@@ -297,6 +297,12 @@ fn passTier(disk: ?*disk_mod.Disk, s: *const lanes.Stream) ?*disk_mod.Disk {
     return if (d.off or s.memory_only) null else d;
 }
 
+/// The disk tier a stream's pass writes: none unless all it holds came from persist-eligible requests (strict taint).
+fn keepTier(disk: ?*disk_mod.Disk, s: *const lanes.Stream) ?*disk_mod.Disk {
+    const d = disk orelse return null;
+    return if (d.off or !s.persist) null else d;
+}
+
 /// Whether one of the prompt cache's marks has its chunk end at `at` (each kept at the chunk end at or before it).
 fn markEnds(marks: []const u32, at: usize) bool {
     for (marks) |w| if (w / model.chunk_rows * model.chunk_rows == at) return true;
@@ -1118,7 +1124,7 @@ pub const Lanes = struct {
         // kept prompt), each at the chunk end at or before it
         const last_end = @min(replay, len - 1) / model.chunk_rows * model.chunk_rows;
         // sf-disk: a pass that keeps states writes its finished blocks as it goes (diskStream), unless it is off disk
-        if (self.passDisk()) |d| d.streaming = d.passing and !d.off and s.persist and s.reuse.hook != null and last_end >= d.settings.min_tokens;
+        if (self.passDisk()) |pass| pass.streaming = if (keepTier(pass, s)) |d| d.passing and s.reuse.hook != null and last_end >= d.settings.min_tokens else false;
         m.fill_seq = seq.items;
         const own: []Span = if (spans.items.len > 0) try gpa.dupe(Span, spans.items) else &.{};
         self.fill = .{ .s = s, .slot = slot, .base = base, .len = len, .replay = replay, .last_end = last_end, .start = start, .keyed = keyed, .cut = cut, .spans = own };
@@ -1663,7 +1669,7 @@ pub const Lanes = struct {
             return err;
         };
         // sf-disk: the kept state to disk too (its blocks mostly streamed already), unless its stream stays off disk
-        if (self.passDisk()) |d| if (s.persist) self.diskSave(d, sn, l.slot, at) catch |err| {
+        if (keepTier(self.passDisk(), s)) |d| self.diskSave(d, sn, l.slot, at) catch |err| {
             if (broken(err)) ended(err) else d.line("event=save result=failed reason={s} tokens={d}", .{ @errorName(err), at });
         };
         return sn;
@@ -3906,6 +3912,27 @@ test "passTier: a salted or cache_persist=false stream does not read the disk ti
     s.memory_only = false;
     d.off = true;
     try std.testing.expectEqual(@as(?*disk_mod.Disk, null), passTier(&d, &s));
+}
+
+test "keepTier: a pass writes the disk tier only when its stream is persist-eligible, even one that reads it" {
+    var d: disk_mod.Disk = undefined;
+    d.off = false;
+    var s: lanes.Stream = undefined;
+    s.images = &.{};
+    s.memory_only = false;
+    s.persist = true;
+    try std.testing.expectEqual(@as(?*disk_mod.Disk, &d), keepTier(&d, &s));
+    try std.testing.expectEqual(@as(?*disk_mod.Disk, null), keepTier(null, &s));
+    s.persist = false; // a true request resuming a tainted state: it reads the disk tier, it writes nothing
+    try std.testing.expectEqual(@as(?*disk_mod.Disk, &d), passTier(&d, &s));
+    try std.testing.expectEqual(@as(?*disk_mod.Disk, null), keepTier(&d, &s));
+    s.memory_only = true; // salted or cache_persist=false: neither
+    try std.testing.expectEqual(@as(?*disk_mod.Disk, null), passTier(&d, &s));
+    try std.testing.expectEqual(@as(?*disk_mod.Disk, null), keepTier(&d, &s));
+    s.persist = true;
+    s.memory_only = false;
+    d.off = true;
+    try std.testing.expectEqual(@as(?*disk_mod.Disk, null), keepTier(&d, &s));
 }
 
 test "a failed pair ends rank 0 with status 3 even when an atexit handler never returns" {
