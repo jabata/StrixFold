@@ -71,8 +71,17 @@ pub const Entry = struct {
     used: u64, // the store's clock at its last keep or resume
     last: []u32, // the last prompt that kept or resumed it
     shared: bool = false, // kept at a shared system block's cut: other conversations resume it, so its own never supersedes it
+    tainted: bool = false, // derived from a cache_persist=false request: it and every state resumed from it stay off disk
+    salt: Salt = no_salt, // only requests with the same cache_salt resume it
     seal: Digest = @splat(0), // the whole digests of the pictures its tokens hold (image_key.sealOf; zero: none)
 };
+
+/// A request's cache_salt as the store keys it (a digest; the salt itself never reaches the engine); zeros: none.
+pub const Salt = [32]u8;
+pub const no_salt: Salt = @splat(0);
+
+/// What a kept state carries beyond its tokens: its taint (cache_persist=false) and its salt.
+pub const Tag = struct { tainted: bool = false, salt: Salt = no_salt };
 
 pub const Counts = struct { hits: u64 = 0, misses: u64 = 0, kept: u64 = 0, evicted: u64 = 0, refused: u64 = 0, failed: u64 = 0 };
 
@@ -137,16 +146,27 @@ pub const Store = struct {
 
     /// The longest kept state `prompt` resumes exactly: its tokens a prefix of the prompt, one row and `tail` past it.
     pub fn find(s: *Store, prompt: []const u32, starts: []const u32) ?*Entry {
-        return s.findSealed(prompt, &.{}, starts);
+        return s.findFull(prompt, &.{}, starts, &no_salt);
+    }
+
+    /// find among the states kept with `salt`.
+    pub fn findAs(s: *Store, prompt: []const u32, starts: []const u32, salt: *const Salt) ?*Entry {
+        return s.findFull(prompt, &.{}, starts, salt);
     }
 
     /// find for a prompt with pictures `spans`: a state resumes only when its seal holds the same whole digests.
     pub fn findSealed(s: *Store, prompt: []const u32, spans: []const KeySpan, starts: []const u32) ?*Entry {
+        return s.findFull(prompt, spans, starts, &no_salt);
+    }
+
+    /// find with both: the pictures' seal and the request's salt.
+    pub fn findFull(s: *Store, prompt: []const u32, spans: []const KeySpan, starts: []const u32, salt: *const Salt) ?*Entry {
         var best: ?*Entry = null;
         var i: usize = 0;
         while (i < s.entries.items.len) {
             const e = s.entries.items[i];
             i += 1;
+            if (!std.mem.eql(u8, &e.salt, salt)) continue;
             if (best != null and e.at <= best.?.at) continue;
             if (!s.holds(e, prompt, spans, starts)) continue;
             switch (s.familyResumes(e, prompt.len)) {
@@ -164,8 +184,13 @@ pub const Store = struct {
 
     /// Where findSealed would resume at most, without asking the family or changing the store (another thread's hint).
     pub fn peekSealed(s: *const Store, prompt: []const u32, spans: []const KeySpan, starts: []const u32) u32 {
+        return s.peekFull(prompt, spans, starts, &no_salt);
+    }
+
+    /// peekSealed among the states kept with `salt`.
+    pub fn peekFull(s: *const Store, prompt: []const u32, spans: []const KeySpan, starts: []const u32, salt: *const Salt) u32 {
         var at: u32 = 0;
-        for (s.entries.items) |e| if (e.at > at and s.holds(e, prompt, spans, starts)) {
+        for (s.entries.items) |e| if (e.at > at and std.mem.eql(u8, &e.salt, salt) and s.holds(e, prompt, spans, starts)) {
             at = e.at;
         };
         return at;
@@ -199,29 +224,41 @@ pub const Store = struct {
         };
         const from = if (ok) e.at else 0;
         s.resumed(e, prompt, ok);
-        s.reserve(prompt, null, l.marks); // restored: the state it resumed may go too (a peer restores before it drops)
+        s.reserveAs(prompt, null, l.marks, &no_salt); // restored: the state it resumed may go too (a peer restores before it drops)
         return .{ .from = from, .marks = l.marks };
     }
 
     /// begin without the restore, for backends that restore inside their own prompt pass and then call `resumed`.
     pub fn lookup(s: *Store, a: Allocator, prompt: []const u32, spans: []const KeySpan, history_len: u32, shared: []const u32, starts: []const u32) !Lookup {
-        const e = s.recall(prompt, starts, s.findSealed(prompt, spans, starts));
+        return s.lookupFull(a, prompt, spans, history_len, shared, starts, &no_salt);
+    }
+
+    /// lookup for a request with `salt` and no pictures.
+    pub fn lookupAs(s: *Store, a: Allocator, prompt: []const u32, history_len: u32, shared: []const u32, starts: []const u32, salt: *const Salt) !Lookup {
+        return s.lookupFull(a, prompt, &.{}, history_len, shared, starts, salt);
+    }
+
+    /// lookup with both: only its own salt's states, sealed alike, and learned states only without a salt.
+    pub fn lookupFull(s: *Store, a: Allocator, prompt: []const u32, spans: []const KeySpan, history_len: u32, shared: []const u32, starts: []const u32, salt: *const Salt) !Lookup {
+        const salted = !std.mem.eql(u8, salt, &no_salt);
+        const own = s.findFull(prompt, spans, starts, salt);
+        const e = if (salted) own else s.recall(prompt, starts, own);
         if (e == null) s.counts.misses += 1;
         const marks_ = try s.fitting(a, try s.marks(a, prompt, if (e) |x| x.at else 0, history_len, shared, starts, if (e) |x| x.last else &.{}));
         for (shared) |w| { // the shared cuts this pass keeps: their states serve other conversations too
             const at = if (s.rules.planned) floorStart(starts, w) else w;
-            if (std.mem.indexOfScalar(u32, marks_, at) != null) s.noteShared(prompt[0 .. at + s.rules.lookahead], spans);
+            if (std.mem.indexOfScalar(u32, marks_, at) != null) s.noteShared(prompt[0 .. at + s.rules.lookahead], spans, salt);
         }
-        s.reserve(prompt, e, marks_);
+        s.reserveAs(prompt, e, marks_, salt);
         return .{ .entry = e, .marks = marks_ };
     }
 
     /// Room for every state the pass keeps, made before it: a peer that mirrors the keeps hears of these evictions with the request.
-    fn reserve(s: *Store, prompt: []const u32, from: ?*Entry, marks_: []const u32) void {
+    fn reserveAs(s: *Store, prompt: []const u32, from: ?*Entry, marks_: []const u32, salt: *const Salt) void {
         var need: u64 = 0;
         for (marks_) |at| need += s.family.vtable.bytes(s.family.ptr, at);
         while (s.held + need > s.budget) {
-            const i = s.victimBut(from, prompt) orelse return;
+            const i = s.victimBut(from, prompt, salt) orelse return;
             s.remove(i);
             s.counts.evicted += 1;
         }
@@ -235,16 +272,17 @@ pub const Store = struct {
         };
     }
 
-    /// A shared cut's tokens hashed, with the seal of the pictures they hold (zero: none).
-    fn sharedKey(tokens: []const u32, seal: Digest) u64 {
+    /// A shared cut's tokens hashed, with the seal of the pictures they hold (zero: none) and the salt (zero: none).
+    fn sharedKey(tokens: []const u32, seal: Digest, salt: *const Salt) u64 {
         var h = std.hash.Wyhash.init(0);
         h.update(std.mem.sliceAsBytes(tokens));
         if (!std.mem.allEqual(u8, &seal, 0)) h.update(&seal);
+        if (!std.mem.eql(u8, salt, &no_salt)) h.update(salt);
         return h.final();
     }
 
-    fn noteShared(s: *Store, tokens: []const u32, spans: []const KeySpan) void {
-        const k = sharedKey(tokens, image_key.sealOf(spans, tokens.len));
+    fn noteShared(s: *Store, tokens: []const u32, spans: []const KeySpan, salt: *const Salt) void {
+        const k = sharedKey(tokens, image_key.sealOf(spans, tokens.len), salt);
         if (std.mem.indexOfScalar(u64, s.shared_keys.items, k) != null) return;
         if (s.shared_keys.items.len == SHARED_KEYS) _ = s.shared_keys.orderedRemove(0);
         s.shared_keys.append(s.gpa, k) catch {};
@@ -309,17 +347,27 @@ pub const Store = struct {
 
     /// The prompt pass stands at `at`: keep its state for `prompt`, evicting to fit; refused (counted) past the budget.
     pub fn keep(s: *Store, prompt: []const u32, at: u32, owner: ?*anyopaque, starts: []const u32) bool {
-        return s.keepSealed(prompt, &.{}, at, owner, starts);
+        return s.keepFull(prompt, &.{}, at, owner, starts, .{});
+    }
+
+    /// keep with the request's tag: a tainted (cache_persist=false) or salted state is never written by --learn.
+    pub fn keepAs(s: *Store, prompt: []const u32, at: u32, owner: ?*anyopaque, starts: []const u32, tag: Tag) bool {
+        return s.keepFull(prompt, &.{}, at, owner, starts, tag);
     }
 
     /// keep for a prompt with pictures `spans`: the state is sealed with the whole digests of those it holds.
     pub fn keepSealed(s: *Store, prompt: []const u32, spans: []const KeySpan, at: u32, owner: ?*anyopaque, starts: []const u32) bool {
+        return s.keepFull(prompt, spans, at, owner, starts, .{});
+    }
+
+    /// keep with both: sealed with its pictures' digests, tagged with the request's taint and salt.
+    pub fn keepFull(s: *Store, prompt: []const u32, spans: []const KeySpan, at: u32, owner: ?*anyopaque, starts: []const u32, tag: Tag) bool {
         const n = @as(usize, at) + s.rules.lookahead;
         if (at == 0 or n > prompt.len) return false;
         s.clock += 1;
         const seal = image_key.sealOf(spans, n);
-        const shared = std.mem.indexOfScalar(u64, s.shared_keys.items, sharedKey(prompt[0..n], seal)) != null;
-        for (s.entries.items) |e| if (e.at == at and std.mem.eql(u32, e.tokens, prompt[0..n]) and std.mem.eql(u8, &e.seal, &seal)) {
+        const shared = std.mem.indexOfScalar(u64, s.shared_keys.items, sharedKey(prompt[0..n], seal, &tag.salt)) != null;
+        for (s.entries.items) |e| if (e.at == at and std.mem.eql(u8, &e.salt, &tag.salt) and std.mem.eql(u32, e.tokens, prompt[0..n]) and std.mem.eql(u8, &e.seal, &seal)) {
             e.used = s.clock; // the same state again: no copy
             e.shared = e.shared or shared;
             return true;
@@ -338,7 +386,7 @@ pub const Store = struct {
                 if (s.family.vtable.trim) |f| f(s.family.ptr, s.budget -| s.held -| bytes); // spare that cannot take this state goes before any state
                 if (s.spare() < free_) continue;
             }
-            s.remove(s.victimBut(null, prompt).?); // its storage may come back spare and take this state
+            s.remove(s.victimBut(null, prompt, &tag.salt).?); // its storage may come back spare and take this state
             s.counts.evicted += 1;
         }
         if (s.entries.items.len == 0) if (s.family.vtable.trim) |f| f(s.family.ptr, s.budget -| bytes);
@@ -359,14 +407,14 @@ pub const Store = struct {
             return s.fail(at, err);
         };
         const charged = if (s.family.vtable.charged) |f| f(s.family.ptr, saved) else bytes;
-        e.* = .{ .tokens = tokens, .at = at, .saved = saved, .bytes = charged, .born = @intCast(prompt.len), .used = s.clock, .last = last, .shared = shared, .seal = seal };
+        e.* = .{ .tokens = tokens, .at = at, .saved = saved, .bytes = charged, .born = @intCast(prompt.len), .used = s.clock, .last = last, .shared = shared, .tainted = tag.tainted, .salt = tag.salt, .seal = seal };
         s.entries.append(s.gpa, e) catch {
             s.free(e);
             return s.fail(at, error.OutOfMemory);
         };
         s.held += charged;
         s.counts.kept += 1;
-        if (shared) s.learn(e, starts);
+        if (shared and !tag.tainted and std.mem.eql(u8, &tag.salt, &no_salt)) s.learn(e, starts);
         if (s.family.vtable.trim) |f| f(s.family.ptr, s.budget -| s.held); // spare storage only inside what the budget leaves
         return true;
     }
@@ -397,7 +445,7 @@ pub const Store = struct {
         const m = im.best(prompt, starts, s.rules.planned, if (have) |x| x.at else 0) orelse return have;
         const bytes = s.family.vtable.bytes(s.family.ptr, m.at);
         while (bytes <= s.budget and s.held + s.spare() + bytes > s.budget) {
-            s.remove(s.victimBut(have, prompt) orelse return have);
+            s.remove(s.victimBut(have, prompt, &no_salt) orelse return have);
             s.counts.evicted += 1;
         }
         if (bytes > s.budget) return have;
@@ -440,13 +488,13 @@ pub const Store = struct {
     }
 
     /// The entry to free first, never `skip` (a pass's resume): one a later prompt extends (never a shared cut), oldest first; else the oldest.
-    fn victimBut(s: *const Store, skip: ?*Entry, prompt: []const u32) ?usize {
+    fn victimBut(s: *const Store, skip: ?*Entry, prompt: []const u32, salt: *const Salt) ?usize {
         var best: ?usize = null;
         for (s.entries.items, 0..) |e, i| {
             if (e.shared or e == skip) continue; // a shared cut is evicted only as the least recently used
-            const now = prompt.len > e.born and prompt.len > e.tokens.len and std.mem.eql(u32, prompt[0..e.tokens.len], e.tokens); // this prompt extends it
+            const now = std.mem.eql(u8, &e.salt, salt) and prompt.len > e.born and prompt.len > e.tokens.len and std.mem.eql(u32, prompt[0..e.tokens.len], e.tokens); // this prompt extends it
             const moved_on = now or for (s.entries.items) |o| {
-                if (o != e and o.born > e.born and o.tokens.len > e.tokens.len and std.mem.eql(u32, o.tokens[0..e.tokens.len], e.tokens)) break true;
+                if (o != e and std.mem.eql(u8, &o.salt, &e.salt) and o.born > e.born and o.tokens.len > e.tokens.len and std.mem.eql(u32, o.tokens[0..e.tokens.len], e.tokens)) break true;
             } else false;
             if (moved_on and (best == null or e.used < s.entries.items[best.?].used)) best = i;
         }
@@ -476,5 +524,6 @@ fn floorStart(starts: []const u32, at: u32) u32 {
 
 test {
     _ = @import("prompt_cache_test.zig");
+    _ = @import("prompt_cache_tag_test.zig");
     _ = @import("prompt_cache_image_test.zig");
 }

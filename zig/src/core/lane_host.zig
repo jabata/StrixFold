@@ -123,7 +123,7 @@ pub const LaneHost = struct {
             const store = job.host.cache orelse return;
             job.host.cache_lock.lockUncancelable(job.host.io);
             defer job.host.cache_lock.unlock(job.host.io);
-            _ = store.keepSealed(job.ids(), job.spans, at, s, job.request.chunks);
+            _ = store.keepFull(job.ids(), job.spans, at, s, job.request.chunks, .{ .tainted = !s.persist, .salt = job.request.cache_salt orelse pc.no_salt });
         }
 
         /// Report a restored prefix or its failed copy; an untouched prefix remains kept.
@@ -215,7 +215,7 @@ pub const LaneHost = struct {
         const r = job.request;
         h.cache_lock.lockUncancelable(h.io);
         defer h.cache_lock.unlock(h.io);
-        return store.lookup(h.gpa, job.ids(), job.spans, r.history_len, r.shared_prefixes, r.chunks);
+        return store.lookupFull(h.gpa, job.ids(), job.spans, r.history_len, r.shared_prefixes, r.chunks, &(r.cache_salt orelse pc.no_salt));
     }
 
     /// Where the cache would resume `job` now: its encode skips the spans before it (a pass resuming earlier waits).
@@ -224,7 +224,7 @@ pub const LaneHost = struct {
         const key = job.key orelse return 0;
         h.cache_lock.lockUncancelable(h.io);
         defer h.cache_lock.unlock(h.io);
-        return store.peekSealed(key, job.spans, job.request.chunks); // (this thread asks the family nothing: its calls send frames)
+        return store.peekFull(key, job.spans, job.request.chunks, &(job.request.cache_salt orelse pc.no_salt)); // (this thread asks the family nothing: its calls send frames)
     }
 
     /// The family's tower gate (Info.tower_slice_ns; 0: free), held only while a stream decodes (never idle, held).
@@ -516,11 +516,13 @@ pub const LaneHost = struct {
     fn admit(h: *LaneHost, job: *Job, budget_ns: u64) bool {
         const r = job.request;
         var reuse: lanes.stream.Reuse = .{};
+        var tainted = false; // the kept state the pass resumes came from a cache_persist=false request, or extends one
         // the entry stays alive until the backend restores it: nothing keeps between here and this stream's own pass
         if (h.cache) |store| if (job.cacheable()) if (h.lookup(store, job)) |l| {
             job.entry = l.entry;
             job.kept0 = store.counts.kept;
             job.marks = l.marks;
+            tainted = if (l.entry) |e| e.tainted else false;
             reuse = .{ .saved = if (l.entry) |e| e.saved else null, .at = if (l.entry) |e| e.at else 0, .marks = l.marks, .hook = .{ .ptr = job, .at = Job.kept } };
         } else |_| {};
         job.proposer = lanes.SuffixLookup.init(h.gpa, .{ .min_match = h.min_match }) catch return h.drop(job, "the drafter could not start");
@@ -544,6 +546,8 @@ pub const LaneHost = struct {
             .cache_key = job.key orelse &.{},
             .cache_spans = job.spans,
             .structure = r.structure,
+            .persist = r.cache_persist and !tainted and r.cache_salt == null,
+            .memory_only = r.cache_salt != null or !r.cache_persist,
         }) catch {
             job.proposer.deinit();
             return h.drop(job, "out of memory");

@@ -23,6 +23,7 @@ const sampling = @import("sampling.zig");
 const link = @import("link.zig");
 const disk_mod = @import("disk.zig");
 const pair_exit = @import("pair_exit.zig");
+const peer_watch = @import("peer_watch.zig");
 const pd = @import("core").prompt_disk;
 const image_key = lanes.image_key;
 const fill_spans = @import("fill_spans.zig");
@@ -288,6 +289,12 @@ pub const Built = struct {
 fn clashes(used: []const [2]usize, lo: usize, hi: usize) bool {
     for (used) |u| if (lo < u[1] and u[0] < hi) return true;
     return false;
+}
+
+/// The disk tier a stream's prompt pass reads: none for a salted or a cache_persist=false request.
+fn passTier(disk: ?*disk_mod.Disk, s: *const lanes.Stream) ?*disk_mod.Disk {
+    const d = disk orelse return null;
+    return if (d.off or s.memory_only) null else d;
 }
 
 /// Whether one of the prompt cache's marks has its chunk end at `at` (each kept at the chunk end at or before it).
@@ -773,6 +780,11 @@ pub const Lanes = struct {
 
     pub fn init(gpa: std.mem.Allocator, m: *Model) Lanes {
         var ln: Lanes = .{ .gpa = gpa, .m = m, .peer = if (m.world > 1) m.peer() else null };
+        // rank 1 gone between primitives ends the pair at once, not at the next request (TF_DS_PEER_WATCH=0: off)
+        const watch = if (std.c.getenv("TF_DS_PEER_WATCH")) |v| !std.mem.eql(u8, std.mem.span(v), "0") else true;
+        if (watch and m.rank == 0) if (ln.peer) |p| peer_watch.start(p.fd, &watch_stop, peerGone) catch |err| {
+            std.log.warn("dsv41: rank 1's link is not watched ({s})", .{@errorName(err)});
+        };
         // the round costs by rows: ROUND_MS[min(rows, len) - 1] (the served table, or TF_DS_ROUND_MS)
         const t = m.round_ms;
         for (&ln.wc, 0..) |*c, i| c.* = .{ .width = @intCast(i + 1), .ms = t[@min(i, t.len - 1)] };
@@ -788,6 +800,7 @@ pub const Lanes = struct {
         }
         self.snaps.deinit(self.gpa);
         for ([_]?Fill{ self.fill, self.held }) |f| if (f) |x| self.gpa.free(x.spans);
+        watch_stop.store(true, .release); // rank 1 leaves after done: that is no failure
         if (self.peer != null) self.send(.done) catch {};
         if (self.disk) |d| d.close(); // (its queued writes finish first, as rank 1's do after done)
         self.disk = null;
@@ -988,7 +1001,7 @@ pub const Lanes = struct {
         // sf-disk: a state on disk past the kept one in memory (after a restart, or when the kept rows went stale)
         const cut = self.held != null; // (sf-disk's pass stays the paused prompt's: a cut-in reads and keeps in memory)
         var disk_k: u32 = 0;
-        if (self.passDisk()) |d| if (!d.off and keyed) {
+        if (passTier(self.passDisk(), s)) |d| if (keyed) {
             d.beginPass(std.mem.sliceAsBytes(key), s.cache_spans);
             const k_min: u32 = if (kept) |sn| @intCast(sn.at / model.chunk_rows) else 0;
             disk_k = diskLongest(d, len, m.cfg.window, k_min);
@@ -1007,7 +1020,7 @@ pub const Lanes = struct {
             s.reuse_failed = true;
             why = placed.why;
             // or from sf-disk's state, as long as the kept one or shorter (the ask above wanted a longer one)
-            if (self.passDisk()) |d| if (!d.off and keyed) {
+            if (passTier(self.passDisk(), s)) |d| if (keyed) {
                 disk_k = diskLongest(d, len, m.cfg.window, 0);
             };
         }
@@ -1104,8 +1117,8 @@ pub const Lanes = struct {
         // where this pass keeps states: the cache's marks and its last chunk end before the replay (the served lane's
         // kept prompt), each at the chunk end at or before it
         const last_end = @min(replay, len - 1) / model.chunk_rows * model.chunk_rows;
-        // sf-disk: a pass that keeps states writes its finished blocks as it goes (diskStream)
-        if (self.passDisk()) |d| d.streaming = d.passing and !d.off and s.reuse.hook != null and last_end >= d.settings.min_tokens;
+        // sf-disk: a pass that keeps states writes its finished blocks as it goes (diskStream), unless it is off disk
+        if (self.passDisk()) |d| d.streaming = d.passing and !d.off and s.persist and s.reuse.hook != null and last_end >= d.settings.min_tokens;
         m.fill_seq = seq.items;
         const own: []Span = if (spans.items.len > 0) try gpa.dupe(Span, spans.items) else &.{};
         self.fill = .{ .s = s, .slot = slot, .base = base, .len = len, .replay = replay, .last_end = last_end, .start = start, .keyed = keyed, .cut = cut, .spans = own };
@@ -1649,8 +1662,8 @@ pub const Lanes = struct {
             self.sendDrop(sn.id) catch {};
             return err;
         };
-        // sf-disk: the kept state to disk too (its blocks mostly streamed already); never this keep's failure
-        if (self.passDisk()) |d| self.diskSave(d, sn, l.slot, at) catch |err| {
+        // sf-disk: the kept state to disk too (its blocks mostly streamed already), unless its stream stays off disk
+        if (self.passDisk()) |d| if (s.persist) self.diskSave(d, sn, l.slot, at) catch |err| {
             if (broken(err)) ended(err) else d.line("event=save result=failed reason={s} tokens={d}", .{ @errorName(err), at });
         };
         return sn;
@@ -2363,6 +2376,11 @@ fn ended(err: anyerror) void {
 }
 
 var exiting: std.atomic.Value(bool) = .init(false);
+var watch_stop: peer_watch.Stop = .init(false);
+
+fn peerGone() void {
+    ended(error.PeerDown);
+}
 
 /// Whether ended() saw the pair fail: rank 0 exits within half a second.
 pub fn pairFailed() bool {
@@ -3873,6 +3891,21 @@ fn failedPairThenServe() noreturn {
         const ts: std.c.timespec = .{ .sec = 60, .nsec = 0 };
         _ = std.c.nanosleep(&ts, null);
     }
+}
+
+test "passTier: a salted or cache_persist=false stream does not read the disk tier" {
+    var d: disk_mod.Disk = undefined;
+    d.off = false;
+    var s: lanes.Stream = undefined;
+    s.images = &.{};
+    s.memory_only = false;
+    try std.testing.expectEqual(@as(?*disk_mod.Disk, &d), passTier(&d, &s));
+    try std.testing.expectEqual(@as(?*disk_mod.Disk, null), passTier(null, &s));
+    s.memory_only = true;
+    try std.testing.expectEqual(@as(?*disk_mod.Disk, null), passTier(&d, &s));
+    s.memory_only = false;
+    d.off = true;
+    try std.testing.expectEqual(@as(?*disk_mod.Disk, null), passTier(&d, &s));
 }
 
 test "a failed pair ends rank 0 with status 3 even when an atexit handler never returns" {

@@ -79,6 +79,9 @@ const Eng = struct {
     opened: bool = false,
     early: usize = 0,
     late: usize = 0,
+    off_disk: usize = 0, // submits with cache_persist false
+    salted: usize = 0, // submits whose salt digest is `salt`
+    salt: ?[32]u8 = null,
 
     fn engine(e: *Eng) api.Engine {
         return .{ .ctx = e, .vtable = &.{ .info = info, .submit = submit, .cancel = cancel, .status = status, .memory = memory } };
@@ -95,6 +98,10 @@ const Eng = struct {
         for (request.prompt, buf) |tok, *byte| byte.* = @intCast(tok);
         e.prompts.append(gpa, buf) catch {};
         if (e.opened) e.late += 1 else e.early += 1;
+        if (!request.cache_persist) e.off_disk += 1;
+        if (request.cache_salt) |d| if (e.salt) |w| if (std.mem.eql(u8, &d, &w)) {
+            e.salted += 1;
+        };
         sink.event(sink.ctx, id, &.{ .prefilled = 0 });
         sink.event(sink.ctx, id, &.{ .tokens = &.{ 'O', 'K' } });
         sink.event(sink.ctx, id, &.{ .finished = .{ .reason = .stop } });
@@ -453,4 +460,34 @@ test "a stream compacts before it opens" {
     try std.testing.expect(watch.saw);
     try std.testing.expect(eng.early >= 1);
     try std.testing.expect(eng.late >= 1);
+}
+
+test "a cache_persist=false, salted request's note passes carry both fields, and no note file is written" {
+    var eng: Eng = .{ .window = 2000, .salt = @import("fields.zig").saltDigest("s1") };
+    var text: Text = .{};
+    defer freePrompts(&eng);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmpDir(a, tmp);
+    const srv = try start(&eng, &text, .{ .fraction = 0.5 }, 8, dir);
+    defer srv.deinit();
+    const msgs = [_]Value{ try userMsg(a, try pads(a, "PRIVATE-", 1200)), try userMsg(a, "TAIL") };
+    const owned = try a.alloc(Value, msgs.len);
+    @memcpy(owned, &msgs);
+    const f = try json.newObject(a);
+    try f.put(a, "cache_persist", .{ .bool = false });
+    try f.put(a, "cache_salt", .{ .string = "s1" });
+    var cx: errors.Cx = .{ .a = a };
+    const reply = try chat.run(srv, &cx, .{ .messages = .{ .array = owned }, .fields = .{ .object = f }, .max_tokens = 32, .temperature = 0 }, null, Stay{});
+    try std.testing.expect(reply.runtime.get("compaction") != null);
+    try std.testing.expect(eng.prompts.items.len >= 2); // at least one note pass and the compacted request
+    try std.testing.expectEqual(eng.prompts.items.len, eng.off_disk);
+    try std.testing.expectEqual(eng.prompts.items.len, eng.salted);
+    var d = try std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true });
+    defer d.close(io);
+    var it = d.iterate();
+    try std.testing.expectEqual(@as(?std.Io.Dir.Entry, null), try it.next(io));
 }

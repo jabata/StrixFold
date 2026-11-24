@@ -21,7 +21,10 @@ fn redact(a: Allocator, v: Value) Allocator.Error!Value {
                 return .{ .object = copy };
             }
             const out = try json.newObject(a);
-            for (o.keys(), o.values()) |k, item| try out.put(a, k, try redact(a, item));
+            for (o.keys(), o.values()) |k, item| {
+                if (std.mem.eql(u8, k, "cache_salt")) continue; // a salt is never written
+                try out.put(a, k, try redact(a, item));
+            }
             return .{ .object = out };
         },
         else => return v,

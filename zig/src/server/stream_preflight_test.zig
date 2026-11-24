@@ -135,6 +135,9 @@ const NoHistory = struct {
     pub fn conversation(_: NoHistory, cx: *errors.Cx, _: json.Value) errors.Refused![]json.Value {
         return cx.refuse("no stored responses in this test");
     }
+    pub fn persisted(_: NoHistory, _: json.Value) bool {
+        return true;
+    }
 };
 
 /// `body` through `route`'s translation and the chat handler, as the route runs it; the preparing count after it.

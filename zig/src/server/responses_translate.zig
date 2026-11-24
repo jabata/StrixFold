@@ -10,7 +10,7 @@ const Cx = errors.Cx;
 const Allocator = std.mem.Allocator;
 
 /// Fields a chat completion reads as they are: OpenAI's and this server's own.
-const passed = [_][]const u8{ "model", "temperature", "top_p", "top_k", "min_p", "draft_temperature", "seed", "stream", "parallel_tool_calls", "stop", "draft", "thinking_budget", "ignore_eos", "priority", "return_token_ids", "chat_template_kwargs" };
+const passed = [_][]const u8{ "model", "temperature", "top_p", "top_k", "min_p", "draft_temperature", "seed", "stream", "parallel_tool_calls", "stop", "draft", "thinking_budget", "ignore_eos", "priority", "return_token_ids", "chat_template_kwargs", "cache_persist", "cache_salt" };
 const refused = [_][2][]const u8{
     .{ "background", "background responses are not supported: send the request and wait for it" },
     .{ "conversation", "conversations are not supported: send previous_response_id or the items" },
@@ -24,6 +24,7 @@ pub const Request = struct {
     added: []Value,
     store: bool,
     stream: bool,
+    persist: bool = true, // the applied cache_persist: false too when a stored response of its chain ran with false
 };
 
 fn kindOf(v: Value) ?Value {
@@ -291,6 +292,11 @@ pub fn translate(cx: *Cx, body: Value, history: anytype) errors.Refused!Request 
     const choice = try toolChoice(cx, body.get("tool_choice"), offered);
     const chat = try json.newObject(a);
     for (passed) |k| if (body.get(k)) |v| try chat.put(a, k, v);
+    // a chain with a cache_persist=false response stays off disk: what that response read and said is in this prompt
+    const sent = body.field("cache_persist");
+    const chained = if (parent) |p| history.persisted(p) else true;
+    const persist = chained and (sent == null or sent.? != .bool or sent.?.bool);
+    if (!chained and (sent == null or sent.? == .bool)) try chat.put(a, "cache_persist", .{ .bool = false });
     var msgs: std.ArrayList(Value) = .empty;
     if (instructions != null and instructions.?.string.len > 0) {
         const sys = try json.newObject(a);
@@ -340,5 +346,7 @@ pub fn translate(cx: *Cx, body: Value, history: anytype) errors.Refused!Request 
     try echo.put(a, "truncation", .{ .string = "disabled" });
     try echo.put(a, "user", body.get("user") orelse .null);
     try echo.put(a, "background", .{ .bool = false });
-    return .{ .chat = .{ .object = chat }, .echo = echo, .added = added, .store = store, .stream = json.truthyField(body, "stream") };
+    // the applied cache_persist when the request sent it (a value neither boolean nor null is refused before this)
+    if (body.has("cache_persist")) try echo.put(a, "cache_persist", .{ .bool = persist });
+    return .{ .chat = .{ .object = chat }, .echo = echo, .added = added, .store = store, .stream = json.truthyField(body, "stream"), .persist = persist };
 }

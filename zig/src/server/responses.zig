@@ -34,6 +34,7 @@ const Entry = struct {
     parent: ?[]const u8,
     messages: []Value,
     size: usize,
+    persist: bool, // false: its request ran with cache_persist=false (a reply that builds on it stays off disk too)
 };
 
 /// The newest stored responses, in memory, for GET, DELETE and ``previous_response_id``.
@@ -62,9 +63,10 @@ pub const Store = struct {
     }
 
     /// Keeps a finished response with the messages it added; the oldest go past 1,024 entries or 256 MiB.
-    pub fn put(s: *Store, io: std.Io, cx: *Cx, response: Value, added: []const Value) !void {
+    pub fn put(s: *Store, io: std.Io, cx: *Cx, response: Value, added: []const Value, persist: bool) !void {
         const e = try s.gpa.create(Entry);
         e.arena = .init(s.gpa);
+        e.persist = persist;
         const a = e.arena.allocator();
         e.response = try json.deepCopy(a, response);
         e.id = e.response.get("id").?.string;
@@ -135,6 +137,21 @@ const History = struct {
         }
         return out.items;
     }
+
+    /// Whether every stored response of the chain ran persist-eligible (one gone since conversation read it: false).
+    pub fn persisted(h: History, rid: Value) bool {
+        if (rid != .string) return true;
+        const s = &h.srv.store;
+        s.mutex.lockUncancelable(h.srv.io);
+        defer s.mutex.unlock(h.srv.io);
+        var at: ?[]const u8 = rid.string;
+        while (at) |id| {
+            const e = s.entries.items[s.find(id) orelse return false];
+            if (!e.persist) return false;
+            at = e.parent;
+        }
+        return true;
+    }
 };
 
 fn refuse(conn: *Conn, a: Allocator, message: []const u8, status: u16, param: ?[]const u8) void {
@@ -185,7 +202,7 @@ pub fn post(srv: *Server, conn: *Conn, a: Allocator) void {
     base.put(a, "output", .{ .array = &.{} }) catch return;
     base.put(a, "usage", .null) catch return;
     for (t.echo.keys(), t.echo.values()) |k, v| base.put(a, k, v) catch return;
-    var reply: Reply = .{ .srv = srv, .a = a, .conn = conn, .base = base, .streaming = t.stream, .keep = t.store, .added = t.added, .cx = &cx };
+    var reply: Reply = .{ .srv = srv, .a = a, .conn = conn, .base = base, .streaming = t.stream, .keep = t.store, .added = t.added, .cx = &cx, .persist = t.persist };
     var out: Wire = .{ .reply = &reply };
     openai.run(srv, a, out.out(), .{ .conn = conn }, true, t.chat);
     if (out.opened or conn.broken) return;
@@ -245,6 +262,7 @@ const Reply = struct {
     keep: bool,
     added: []Value,
     cx: *Cx,
+    persist: bool,
     items: std.ArrayList(*json.Object) = .empty,
     current: ?*json.Object = null,
     calls: std.AutoArrayHashMapUnmanaged(i64, *json.Object) = .empty,
@@ -439,7 +457,7 @@ const Reply = struct {
         if (!incomplete) try r.put(final, "completed_at", try r.int(std.Io.Clock.real.now(r.srv.io).toSeconds()));
         if (stats) |s| if (s != .null) try r.put(final, "tensorfold", s);
         r.final = .{ .object = final };
-        if (r.keep) r.srv.store.put(r.srv.io, r.cx, .{ .object = final }, r.added) catch {};
+        if (r.keep) r.srv.store.put(r.srv.io, r.cx, .{ .object = final }, r.added, r.persist) catch {};
         try r.event(if (incomplete) "response.incomplete" else "response.completed", &.{.{ "response", .{ .object = final } }});
         return .{ .object = final };
     }

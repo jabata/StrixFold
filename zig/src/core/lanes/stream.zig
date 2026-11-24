@@ -173,6 +173,8 @@ pub const Spec = struct {
     cache_key: []const u32 = &.{}, // with images: the ids the prompt caches key it by (empty: none kept or resumed)
     cache_spans: []const image_key.KeySpan = &.{}, // with images: each picture's span and whole digest
     structure: ?Structure = null, // the grammar every reply token keeps to (a backend's draws enforce it)
+    persist: bool = true, // false: no state this stream's prompt pass computes may reach disk (a backend's tier)
+    memory_only: bool = false, // cache_salt or cache_persist=false: a backend's disk tier neither reads nor writes for it
 };
 
 pub const Stream = struct {
@@ -197,6 +199,8 @@ pub const Stream = struct {
     cache_key: []const u32 = &.{},
     cache_spans: []const image_key.KeySpan = &.{},
     structure: ?Structure = null,
+    persist: bool = true, // the Spec's
+    memory_only: bool = false, // the Spec's
     cached: u32 = 0, // prompt tokens the backend restored from `reuse` (its prompt pass started there)
     reuse_failed: bool = false, // the backend's restore of `reuse` failed: it prefilled from 0
     context: std.ArrayList(u32) = .empty,
@@ -256,6 +260,8 @@ pub const Stream = struct {
             .cache_key = spec.cache_key,
             .cache_spans = spec.cache_spans,
             .structure = spec.structure,
+            .persist = spec.persist,
+            .memory_only = spec.memory_only,
         };
         try s.context.appendSlice(gpa, spec.prompt);
         return s;

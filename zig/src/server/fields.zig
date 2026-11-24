@@ -343,3 +343,26 @@ test "a top-level thinking switch, as DeepSeek's API sends it; chat_template_kwa
         if (c[2]) |e| try std.testing.expectEqualStrings(e, got.effort.?) else try std.testing.expect(got.effort == null);
     }
 }
+
+/// ``cache_persist``: absent or null is true, a boolean is itself, anything else is a 400 (invalid_cache_persist).
+pub fn cachePersist(cx: *Cx, body: Value) errors.Refused!bool {
+    const v = body.field("cache_persist") orelse return true;
+    if (v != .bool) return cx.invalid("cache_persist", "invalid_cache_persist", "'cache_persist' must be a boolean");
+    return v.bool;
+}
+
+/// ``cache_salt``: absent or null is none; else a string of 1 to 1024 bytes, or a 400 (invalid_cache_salt).
+pub fn cacheSalt(cx: *Cx, body: Value) errors.Refused!?[]const u8 {
+    const v = body.field("cache_salt") orelse return null;
+    if (v != .string or v.string.len == 0 or v.string.len > 1024)
+        return cx.invalid("cache_salt", "invalid_cache_salt", "'cache_salt' must be a non-empty string of at most 1024 bytes");
+    return v.string;
+}
+
+/// The digest the engine keys a salted request's states by; the salt itself goes no further than the server.
+pub fn saltDigest(salt: []const u8) [32]u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update("tensorfold cache_salt\x00");
+    h.update(salt);
+    return h.finalResult();
+}

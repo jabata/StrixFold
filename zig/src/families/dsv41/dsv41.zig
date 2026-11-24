@@ -54,6 +54,7 @@ pub const model = @import("model.zig");
 pub const lanes = @import("lanes.zig");
 pub const stop_marker = @import("stop_marker.zig");
 pub const pair_exit = @import("pair_exit.zig");
+pub const peer_watch = @import("peer_watch.zig");
 pub const coll = @import("coll.zig");
 pub const fan = @import("fan.zig");
 pub const tcp_wire = @import("tcp_wire.zig");
@@ -112,6 +113,7 @@ test {
     refAll(lanes);
     refAll(stop_marker);
     refAll(pair_exit);
+    refAll(peer_watch);
     refAll(coll);
     refAll(fan);
     refAll(blas);

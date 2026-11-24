@@ -105,6 +105,9 @@ pub fn errorBody(a: Allocator, cx: *const Cx, param: ?[]const u8) Allocator.Erro
     if (cx.kind == .context_length) {
         try o.put(a, "param", if (param) |p| .{ .string = p } else .null);
         try o.put(a, "code", .{ .string = "context_length_exceeded" });
+    } else if (cx.code) |code| {
+        try o.put(a, "param", if (cx.param) |p| .{ .string = p } else .null);
+        try o.put(a, "code", .{ .string = code });
     }
     return .{ .object = o };
 }
@@ -127,6 +130,9 @@ const Plan = struct {
     separate_usage: bool,
     policy: tool_stream.Policy,
     named: []const u8,
+    /// The applied cache_persist, echoed in the reply when the request sent the field (no field: the reply as before).
+    persist: bool = true,
+    echo_persist: bool = false,
 };
 
 /// Everything checked before a reply starts (a refusal here is a 400 with no stream opened).
@@ -134,7 +140,10 @@ fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value) errors.Refused!Plan {
     const body = try fields.parseNumbers(cx, raw);
     try fields.validateModalities(cx, body);
     try fields.probabilityOptions(cx, body);
-    if (srv.config.request_log) |path| request_log.append(cx.a, path, body);
+    const persist = try fields.cachePersist(cx, body);
+    const salt = try fields.cacheSalt(cx, body);
+    // a cache_persist=false body is never written: the request log is a file
+    if (persist) if (srv.config.request_log) |path| request_log.append(cx.a, path, body);
     var input: chat.Input = .{ .fields = undefined };
     // an engine with vision takes image parts: their placeholders in the text, their bytes in input.images
     var images: messages.Images = .{ .placeholder = if (srv.info.vision) |v| v.placeholder else "", .max = srv.config.max_images };
@@ -167,6 +176,8 @@ fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value) errors.Refused!Plan {
     const thinking = try fields.thinkingFields(cx, body, srv.effort_levels);
     if (thinking.effort) |e| try sampling.put(cx.a, "reasoning_effort", .{ .string = e });
     if (thinking.enable) |on| try sampling.put(cx.a, "enable_thinking", .{ .bool = on });
+    try sampling.put(cx.a, "cache_persist", .{ .bool = persist });
+    if (salt) |t| try sampling.put(cx.a, "cache_salt", .{ .string = t });
     input.fields = .{ .object = sampling };
     var policy: tool_stream.Policy = .{};
     if (body.field("parallel_tool_calls")) |p| {
@@ -180,6 +191,8 @@ fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value) errors.Refused!Plan {
         .separate_usage = options != null and options.? == .object and json.truthyField(options.?, "include_usage"),
         .policy = policy,
         .named = replyModel(srv, body),
+        .persist = persist,
+        .echo_persist = body.has("cache_persist"),
     };
 }
 
@@ -313,6 +326,7 @@ const Run = struct {
         if (reply.stop_sequence) |s| try o.put(r.a, "stop_sequence", .{ .string = s });
         try o.put(r.a, "tensorfold", reply.runtime);
         try o.put(r.a, "speculative", reply.speculative);
+        if (r.plan.echo_persist) try o.put(r.a, "cache_persist", .{ .bool = r.plan.persist });
     }
 
     /// ``ToolCallPolicy.finish``: the reply's calls parsed out of its content (the DeepSeek-V4.1 dialect: the calls its
@@ -556,6 +570,7 @@ const Run = struct {
             const u = r.chunk(null, null) catch return;
             u.object.put(a, "choices", .{ .array = &.{} }) catch return;
             u.object.put(a, "usage", use) catch return;
+            if (r.plan.echo_persist) u.object.put(a, "cache_persist", .{ .bool = r.plan.persist }) catch return;
             r.emit(u) catch return;
         }
         r.out.vt.event(r.out.ctx, null) catch {};

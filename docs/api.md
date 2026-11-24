@@ -367,6 +367,26 @@ engine that is the last 2,048-token boundary at or before the cut. k must be a J
 number of messages; any other value (`2.0`, `"2"`, `true`, 0, a negative number, k past the conversation) is ignored,
 not refused, and a cut under 512 tokens adds nothing. `/v1/messages` and `/v1/responses` do not pass the field on.
 
+`cache_persist: false` on `/v1/chat/completions`, `/v1/completions`, `/v1/messages` and `/v1/responses` keeps everything
+derived from the request off disk: its prompt states stay in RAM (they still serve later turns there and leave with RAM
+eviction or a restart), the sf-disk tier writes none of them on either rank, `--learn` learns none of them, and the
+request log and the compaction note file skip it. It does not read the disk tier either: it resumes RAM states only.
+A state it keeps is marked, and so is every state a later pass builds on a marked one, whatever that later request
+sends: none of them is ever written. A `/v1/responses` request whose `previous_response_id` chain holds a response
+made with `false` runs with `false` too (its prompt carries that response's text). Absent or `null` is `true`, today's behavior; any value that is neither a boolean nor `null`
+is refused with HTTP 400, code `invalid_cache_persist`. A reply to a request that sent the field echoes the applied
+value as a top-level `cache_persist` boolean (chat and text completions; a stream: on its finishing chunk and its usage
+chunk, never on a content delta; Responses: on its response object); other replies are unchanged. The request log
+and the compaction note file do write a later `true` request's own body and notes, which repeat the earlier turns'
+text: a deployment that must keep a `false` conversation off disk runs without either.
+
+`cache_salt` (a string of 1 to 1024 bytes, as vLLM's field) on the same endpoints separates prompt states by salt: a
+salted request resumes only states kept by requests with the same salt, and an unsalted request never resumes a salted
+one, so clients that do not share a salt cannot reuse or probe each other's prompts. The engine sees only a digest of
+the salt; the request log drops the field, and nothing logs it. A salted request keeps its states in RAM only: it
+neither reads nor writes the sf-disk tier, `--learn` skips it, and compaction keeps no note file for it. Any other value
+than a string of that length or `null` is refused with HTTP 400, code `invalid_cache_salt`.
+
 What a miss costs, from real agent work ([RESULTS.md](RESULTS.md#real-agent-work)): an uncached prompt reads at about
 1,100–1,250 tokens a second. On the Ryzen AI Halo pair, a 131K-token conversation read from the start took 108 s. On a
 Bosgame M5 pair, a 24K-token re-read took about 25 s. A prompt is read whole before the pair's next decode step, so the

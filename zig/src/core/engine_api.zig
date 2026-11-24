@@ -74,6 +74,10 @@ pub const Request = struct {
     structure: ?Structure = null,
     /// Stop a short exact cycle while the think block is open.
     loop_guard: bool = false,
+    /// false (`cache_persist`): nothing derived from this request reaches disk; it may still read disk states.
+    cache_persist: bool = true,
+    /// `cache_salt`'s digest: the request resumes only states kept with the same one (null: unsalted states only).
+    cache_salt: ?[32]u8 = null,
 };
 
 pub const Reason = enum { stop, length, cancelled, failed };
@@ -288,6 +292,8 @@ pub const keepalive = @import("keepalive.zig");
 test {
     _ = @import("lane_host.zig");
     _ = @import("lane_host_reuse_test.zig");
+    _ = @import("lane_host_persist_test.zig");
+    _ = @import("lane_host_salt_test.zig");
     _ = @import("lane_host_encode_test.zig");
     _ = @import("prompt_cache.zig");
     _ = @import("prompt_imprint.zig");

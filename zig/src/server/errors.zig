@@ -26,6 +26,9 @@ pub const Cx = struct {
     a: Allocator,
     kind: Kind = .request,
     message: []const u8 = "",
+    /// A request error's ``param`` and ``code`` (OpenAI's), for a field clients key on; null: neither is sent.
+    code: ?[]const u8 = null,
+    param: ?[]const u8 = null,
 
     pub fn fail(cx: *Cx, kind: Kind, comptime fmt: []const u8, args: anytype) Refused {
         cx.kind = kind;
@@ -36,6 +39,15 @@ pub const Cx = struct {
     pub fn refuse(cx: *Cx, message: []const u8) Refused {
         cx.kind = .request;
         cx.message = message;
+        return error.Refused;
+    }
+
+    /// A request error naming the field and its code (``invalid_cache_persist``, say).
+    pub fn invalid(cx: *Cx, param: []const u8, code: []const u8, message: []const u8) Refused {
+        cx.kind = .request;
+        cx.message = message;
+        cx.param = param;
+        cx.code = code;
         return error.Refused;
     }
 

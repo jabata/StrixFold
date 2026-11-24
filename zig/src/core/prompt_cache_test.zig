@@ -34,6 +34,8 @@ pub const Fake = struct {
     peer: ?*Peer = null, // speed-up mode's rank 1: it keeps the same states and drops them only when a request names them
     window: u32 = 0, // checked(): a state resumes a prompt only this many tokens or more before its end
     dead_at: u32 = 0, // checked(): the state at this position lost its rows (0: none)
+    tainted: bool = false, // the pass is a cache_persist=false request's (or extends one): its keeps are tainted
+    salt: pc.Salt = pc.no_salt, // the pass's request's cache_salt digest
 
     const State = struct { at: u32, sum: u64 };
 
@@ -53,7 +55,7 @@ pub const Fake = struct {
         return st.at != of(ptr).dead_at;
     }
     /// With learned states on disk: a state's position and sum in one file.
-    fn learned(f: *Fake) Snapshots {
+    pub fn learned(f: *Fake) Snapshots {
         return .{ .ptr = f, .vtable = &.{ .bytes = bytesFn, .save = saveFn, .restore = restoreFn, .drop = dropFn, .write = writeFn, .read = readFn, .forget = forgetFn } };
     }
     fn forgetFn(_: *anyopaque, dir: [:0]const u8, key: u64) void {
@@ -148,7 +150,7 @@ pub const Fake = struct {
 
     /// A prompt pass from `plan.from`, keeping at each mark; returns the sum a fresh pass would give.
     pub fn pass(f: *Fake, s: *Store, prompt: []const u32, plan: Plan) u64 {
-        if (plan.from == 0) f.* = .{ .gpa = f.gpa, .fail_save = f.fail_save, .fail_restore = f.fail_restore, .live = f.live, .spare_bytes = f.spare_bytes, .peer = f.peer, .window = f.window, .dead_at = f.dead_at };
+        if (plan.from == 0) f.* = .{ .gpa = f.gpa, .fail_save = f.fail_save, .fail_restore = f.fail_restore, .live = f.live, .spare_bytes = f.spare_bytes, .peer = f.peer, .window = f.window, .dead_at = f.dead_at, .tainted = f.tainted, .salt = f.salt };
         if (f.peer) |p| p.in_pass = true;
         defer if (f.peer) |p| {
             p.in_pass = false;
@@ -158,7 +160,7 @@ pub const Fake = struct {
             f.sum = f.sum *% 31 +% t;
             f.at += 1;
             if (mi < plan.marks.len and plan.marks[mi] == f.at) {
-                _ = s.keep(prompt, f.at, null, &.{});
+                _ = s.keepAs(prompt, f.at, null, &.{}, .{ .tainted = f.tainted, .salt = f.salt });
                 mi += 1;
             }
         }

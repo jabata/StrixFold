@@ -10,8 +10,8 @@ const routes = @import("routes.zig");
 const Conn = @import("http_conn.zig").Conn;
 
 /// One byte per character; a tools block first, then each message as a role letter, its content and a newline.
-const RoleText = struct {
-    fn text(t: *@This()) model_text.Text {
+pub const RoleText = struct {
+    pub fn text(t: *@This()) model_text.Text {
         return .{ .ctx = t, .vtable = &.{ .encode = encode, .decode = decode, .token_id = tokenId, .token_string = tokenString, .vocab_size = vocabSize, .eos_ids = eosIds, .render = render, .template_source = templateSource } };
     }
 
