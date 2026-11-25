@@ -567,6 +567,8 @@ test "a turn whose long start is kept cuts in on the tokens it reads; with nothi
 test "a turn whose kept state went stale, or is lost at its placement, waits for the paused pass, which reads on" {
     try warmTurnCutsIn(.stale);
     try warmTurnCutsIn(.lost);
+}
+
 test "between a paused pass's slices the decoding stream runs fill_rounds rounds (one when unset)" {
     for ([_]u32{ 1, 3 }) |k| {
         var r: Rig = undefined;
@@ -579,4 +581,25 @@ test "between a paused pass's slices the decoding stream runs fill_rounds rounds
         for (1..4) |i| try std.testing.expectEqual(@as(u64, k), q.long_rounds[i] - q.long_rounds[i - 1]);
         try r.end();
     }
+}
+
+test "with fill_rounds k a cut-in decodes k rounds a pause too, so it ends k times sooner in the long pass" {
+    var at_done: [2]usize = .{ 0, 0 };
+    for ([_]u32{ 1, 3 }, 0..) |k, ki| {
+        var r: Rig = undefined;
+        try r.startRounds(8, chunks, k);
+        defer r.deinit();
+        r.seen.core = &r.core;
+        r.seen.short_request = .{ .prompt = &short, .max_tokens = 7 };
+        try r.begin(6);
+        try std.testing.expectEqual(@as(?Reason, Reason.length), r.seen.waitDone(3));
+        try std.testing.expectEqual(@as(?Reason, Reason.length), r.seen.waitDone(2));
+        const q = &r.seen;
+        for (1..4) |i| try std.testing.expectEqual(@as(u64, k), q.long_rounds[i] - q.long_rounds[i - 1]);
+        try std.testing.expectEqual(@as(usize, 7), q.tokens[3].items.len);
+        at_done[ki] = q.long_at_short_done.?;
+        try r.end();
+    }
+    // one round a pause: the short's 6 tokens after its first take 6 pauses; three rounds a pause: 2
+    try std.testing.expect(at_done[1] + 3 <= at_done[0]);
 }
