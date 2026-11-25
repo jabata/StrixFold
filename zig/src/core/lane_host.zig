@@ -476,8 +476,10 @@ pub const LaneHost = struct {
             if (read > most) {
                 job.waits_pass = h.passes;
                 h.unlock();
+                noteCut(job, read, "waits for the paused pass");
                 continue;
             }
+            noteCut(job, read, "cuts in");
             _ = h.queued.orderedRemove(i);
             h.admitted.append(h.gpa, job) catch {
                 h.unlock();
@@ -489,7 +491,13 @@ pub const LaneHost = struct {
         }
     }
 
-    /// A text cut-in's read: the prompt past the longest state it would resume (peeked: no family call).
+    /// The cut-in tripwire's line: the request, its tokens to read past what is kept, and what it does.
+    fn noteCut(job: *const Job, read: usize, does: []const u8) void {
+        if (@import("builtin").is_test) return;
+        std.log.info("cut-in: request {d} {s}: {d} tokens to read past {d} kept", .{ job.id, does, read, job.request.prompt.len -| read });
+    }
+
+    /// A text cut-in's read: the prompt past the longest state kept under its salt (peeked: no family call).
     fn cutInSize(h: *LaneHost, r: *const Request) usize {
         const store = h.cache orelse return r.prompt.len;
         h.cache_lock.lockUncancelable(h.io);
@@ -593,6 +601,7 @@ pub const LaneHost = struct {
         // a cut-in whose kept state went at its placement (the family refused before any frame): it waits for the pass
         if (e == error.KeptStateLost and h.filling != null and h.filling != job) {
             job.waits_pass = h.passes;
+            noteCut(job, job.request.prompt.len, "waits for the paused pass: its kept state went at its placement");
             return h.putBack(job);
         }
         return h.drop(job, h.words(e));
