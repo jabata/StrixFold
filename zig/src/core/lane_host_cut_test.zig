@@ -31,6 +31,8 @@ const Seen = struct {
     then: Then = .nothing,
     acted: bool = false,
     long_chunks: usize = 0,
+    core: ?*lanes.Engine = null,
+    long_rounds: [4]u64 = @splat(0), // the core's rounds when the long pass's chunks 2 to 5 began (its first slice: 0, 1)
     short_chunks: usize = 0,
     long_at_short: ?usize = null, // the long pass's chunks read when the short's pass began
     long_at_short_done: ?usize = null, // and when the short request ended
@@ -45,6 +47,7 @@ const Seen = struct {
         var submit = false;
         var cancel = false;
         if (s.prompt_len == long.len) {
+            if (chunk >= 2 and chunk <= 5) q.long_rounds[chunk - 2] = if (q.core) |c| c.steps else 0;
             q.long_chunks += 1;
             submit = chunk == 1;
         } else if (s.prompt_len == short.len) {
@@ -138,6 +141,10 @@ const Rig = struct {
     stopped: bool = false,
 
     fn start(r: *Rig, cut_in: u32, n: usize) !void {
+        return r.startRounds(cut_in, n, 1);
+    }
+
+    fn startRounds(r: *Rig, cut_in: u32, n: usize, rounds: u32) !void {
         const gpa = std.testing.allocator;
         r.cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
         r.target = .{ .gpa = gpa, .prefill_chunks = n, .slice_chunks = 1 };
@@ -146,7 +153,7 @@ const Rig = struct {
         r.seen = .{ .target = &r.target };
         r.target.prefill_hook = Seen.hook;
         r.target.prefill_hook_ctx = &r.seen;
-        r.host = LaneHost.init(gpa, std.testing.io, &r.core, .{ .lanes = 3, .fill_slice_ns = std.time.ns_per_s, .fill_cut_in = cut_in });
+        r.host = LaneHost.init(gpa, std.testing.io, &r.core, .{ .lanes = 3, .fill_slice_ns = std.time.ns_per_s, .fill_cut_in = cut_in, .fill_rounds = rounds });
         r.stopped = false;
         try r.host.start();
         r.seen.e = r.host.engine();
@@ -560,4 +567,16 @@ test "a turn whose long start is kept cuts in on the tokens it reads; with nothi
 test "a turn whose kept state went stale, or is lost at its placement, waits for the paused pass, which reads on" {
     try warmTurnCutsIn(.stale);
     try warmTurnCutsIn(.lost);
+test "between a paused pass's slices the decoding stream runs fill_rounds rounds (one when unset)" {
+    for ([_]u32{ 1, 3 }) |k| {
+        var r: Rig = undefined;
+        try r.startRounds(0, chunks, k);
+        defer r.deinit();
+        r.seen.core = &r.core;
+        try r.begin(6);
+        try std.testing.expectEqual(@as(?Reason, Reason.length), r.seen.waitDone(2));
+        const q = &r.seen;
+        for (1..4) |i| try std.testing.expectEqual(@as(u64, k), q.long_rounds[i] - q.long_rounds[i - 1]);
+        try r.end();
+    }
 }

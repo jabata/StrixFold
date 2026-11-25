@@ -75,6 +75,13 @@ pub const Engine = struct {
         return n;
     }
 
+    /// The streams a round would step now (live, unfinished, not paused mid-prompt).
+    pub fn decodingCount(e: *const Engine) usize {
+        var n: usize = 0;
+        for (e.live.items) |s| n += @intFromBool(!s.finished and !s.paused);
+        return n;
+    }
+
     /// Prefill a stream, draw its first token and ask for its first drafts; it takes part from the next round.
     pub fn addStream(e: *Engine, s: *Stream) !void {
         _ = try e.fillStream(s, std.math.maxInt(u64), true);

@@ -58,6 +58,7 @@ pub const LaneHost = struct {
     finish_until: ?i96 = null,
     filling: ?*Job = null, // the one request whose prompt pass paused for the other streams' rounds (and a cut-in)
     passes: u64 = 0, // prompt passes that paused so far: a cut-in refused behind one waits until another (filling) began
+    pause_rounds: u32 = 0, // rounds run since the paused pass's last slice
     arrivals: u64 = 0, // requests submitted so far (the lock held): a job's place among its queue class
 
     const Mark = struct { at: i96, tokens: u64 };
@@ -828,7 +829,14 @@ pub const LaneHost = struct {
                 }
                 h.sliceTower();
             }
-            if (h.filling) |job| h.fillMore(job); // a round, then the paused pass's next slice
+            if (h.filling) |job| {
+                // fill_rounds rounds (while a stream decodes), then the paused pass's next slice
+                h.pause_rounds += 1;
+                if (h.pause_rounds >= h.info_.fill_rounds or h.core.decodingCount() == 0) {
+                    h.pause_rounds = 0;
+                    h.fillMore(job);
+                }
+            }
         }
     }
 
