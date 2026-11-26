@@ -505,19 +505,19 @@ pub const LaneHost = struct {
         return readSize(store, r);
     }
 
-    /// The same past the state the family resumes (findSealed: a stale one leaves the store), on the engine thread.
+    /// The same past the state the family resumes (findFull: a stale one leaves the store), on the engine thread.
     fn cutInRead(h: *LaneHost, job: *const Job) usize {
         const r = job.request;
         const store = h.cache orelse return r.prompt.len;
         h.cache_lock.lockUncancelable(h.io);
         defer h.cache_lock.unlock(h.io);
-        const e = store.findSealed(r.prompt, &.{}, r.chunks) orelse return r.prompt.len;
+        const e = store.findFull(r.prompt, &.{}, r.chunks, &(r.cache_salt orelse pc.no_salt)) orelse return r.prompt.len;
         return r.prompt.len - e.at;
     }
 
-    /// The prompt past the longest state `store` keeps that the request would resume.
+    /// The prompt past the longest state `store` keeps under the request's salt that it would resume.
     pub fn readSize(store: *const pc.Store, r: *const Request) usize {
-        return r.prompt.len - store.peekSealed(r.prompt, &.{}, r.chunks);
+        return r.prompt.len - store.peekFull(r.prompt, &.{}, r.chunks, &(r.cache_salt orelse pc.no_salt));
     }
 
     /// An admitted job's stream and its prompt pass for budget_ns (a whole pass for a cut-in).
