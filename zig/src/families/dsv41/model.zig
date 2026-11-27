@@ -1162,6 +1162,7 @@ pub const Model = struct {
         }
         // the one begun gather: the half queued last's
         var pend: ?coll.Coll.Pending = null;
+        for (&sh) |*x| x.pend = &pend;
         const Zip = struct {
             fn next(en: *const prompt.Engine, p: *?coll.Coll.Pending, site: coll.Site, src: u64, dst: u64, count: usize, dtype: coll.DType) !void {
                 if (p.*) |q| try en.comm.gatherEnd(q, en.s);
@@ -1249,6 +1250,8 @@ pub const Model = struct {
         // A's cut (its layer-cut mixes and kv source: A's own gathered rows only) while B's last MoE gather moves
         const a_past = try prompt.replayCut(e, hs[0], &m.view, &sh[0], cut, replay, m.host_pos[0..s]);
         if (pend) |q| try e.comm.gatherEnd(q, e.s);
+        pend = null;
+        for (&sh) |*x| x.pend = null;
         if (a_past) return error.SplitPastReplay;
         const ch = hs[1];
         if (!try prompt.replayCut(e, ch, &m.view, &sh[1], cut, replay, m.host_pos[s..n])) return false;

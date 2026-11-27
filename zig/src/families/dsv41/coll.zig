@@ -75,6 +75,7 @@ pub const Phase = enum(u16) {
     ring_setup, // CUDA: the RDMA rings' queue-pair infos and their start barrier
     two_parts, // CUDA world 4: prompt2d's parts
     two_pair, // CUDA world 4: prompt2d's pair exchanges
+    prompt_index, // prompt.zig indexer: the ranks' row halves of a long chunk's selection
     test_only = 0xffff,
 };
 

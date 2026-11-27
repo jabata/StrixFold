@@ -755,7 +755,34 @@ pub const Caches = struct {
 
 /// What one forward carries from layer to layer (model.py _forward_k's `shared`): the latest kv-source layer, and the
 /// latest indexer's selection (in the chunk's cidx, kk a row).
-pub const Shared = struct { kv_layer: ?usize = null, kk: ?usize = null, pool: bool = false };
+pub const Shared = struct {
+    kv_layer: ?usize = null,
+    kk: ?usize = null,
+    pool: bool = false,
+    pend: ?*?coll.Coll.Pending = null, // a split chunk's begun gather (model.zig Zip): ended before the indexer's own
+};
+
+/// A chunk ending at this position or later splits its indexer rows between the two ranks (indexSplit).
+pub const index_split_from: usize = 65536;
+
+/// This rank's rows [lo, hi) of a long TP2 chunk's indexer selection (indexGather joins the halves); null: all rows.
+pub fn indexSplit(e: *const Engine, ch: *const Chunk) ?[2]usize {
+    const n = ch.n;
+    if (e.world != 2 or two2d(e) != null or n < 512 or n % 2 != 0 or ch.start + n < index_split_from) return null;
+    const h = n / 2;
+    const r: usize = e.comm.rank;
+    return .{ r * h, (r + 1) * h };
+}
+
+/// The ranks' halves of cidx [n, kk] gathered in place, after the split chunk's begun gather ends (one at a time).
+fn indexGather(e: *const Engine, ch: *const Chunk, sh: *Shared, li: usize, kk: usize) !void {
+    if (sh.pend) |p| if (p.*) |q| {
+        try e.comm.gatherEnd(q, e.s);
+        p.* = null;
+    };
+    const per = ch.n / 2 * kk;
+    try e.comm.allGather(.at(.prompt_index, li), ch.cidx + @as(u64, e.comm.rank) * per * 8, ch.cidx, per, .i64, e.s);
+}
 
 /// The chunk's rows: token ids at positions start .., their streams h [n, hc, D] (every stream the token's embedding
 /// row) and pre [n, hc] = (1, 0, 0, 0): embed_init, the bytes of forward()'s embedding rows expanded over the streams.
@@ -1081,11 +1108,13 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
     const pooled = !keyed and nbk > c.candidate_blocks;
     if (pooled and (ch.pool == 0 or nbk > ch.pool_ms)) return error.ChunkTooLong;
     const pk = @min(c.candidate_blocks, nbk);
-    var r0: usize = 0;
-    while (r0 < n) : (r0 += rb) {
+    const split = indexSplit(e, ch);
+    const rows: [2]usize = split orelse .{ 0, n };
+    var r0: usize = rows[0];
+    while (r0 < rows[1]) : (r0 += rb) {
         // the block's rows: iq[r0:r1] and wts[r0:r1] as views (their offsets the served pointers'), vis[r0:r1] at a
         // 16-byte-aligned address (visBlock), its selection into cidx[r0:r1]
-        const m = @min(n, r0 + rb) - r0;
+        const m = @min(rows[1], r0 + rb) - r0;
         const q = ch.iq4 + r0 * ih * id * 2;
         const wb = ch.iw + r0 * ih * 2;
         const vr = try visBlock(e, ch, r0, m);
@@ -1108,6 +1137,7 @@ fn indexer(e: *const Engine, ch: *Chunk, cs: *const Caches, sh: *Shared, li: usi
         }
     }
     if (pooled and li == c.candidate_source) sh.pool = true;
+    if (split != null) try indexGather(e, ch, sh, li, kk);
     sh.kk = kk;
 }
 
