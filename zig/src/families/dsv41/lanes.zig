@@ -40,7 +40,7 @@ const max_streams = model.max_streams;
 const max_rows = round.max_rows;
 
 /// A window of the pending row and the drafter's block: the widest one the gates checked row for row.
-pub const window_rows = 6;
+pub const window_rows = 12;
 
 /// The image rows a fill_images frame carries at most.
 pub const image_piece = 32 << 10;
@@ -459,7 +459,7 @@ test "round_sha's line: its keys, then one digest a window row, each the sha256 
     const a = std.testing.allocator;
     const V = 129280; // the served vocabulary: a row is 517,120 bytes
     // a round of two windows, as verify holds them: rows 0-1 (a greedy window's download) and 2-7 (a sampled window)
-    const traced = try a.alloc(f32, 8 * V);
+    const traced = try a.alloc(f32, @max(8, 2 + window_rows) * V);
     defer a.free(traced);
     var rng = std.Random.DefaultPrng.init(41);
     for (traced) |*x| x.* = rng.random().floatNorm(f32) * 8;
