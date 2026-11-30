@@ -204,6 +204,7 @@ pub const HfText = struct {
             .render = renderFn,
             .template_source = sourceFn,
             .special = specialFn,
+            .added = addedFn,
         } };
     }
 
@@ -211,6 +212,11 @@ pub const HfText = struct {
         const t = self(ctx);
         const piece = t.tok.id_to_token.get(id) orelse return false;
         return t.tok.specials.contains(piece);
+    }
+
+    fn addedFn(ctx: *anyopaque, id: u32) bool {
+        for (self(ctx).tok.added) |x| if (x.id == id) return true;
+        return false;
     }
 
     fn self(ctx: *anyopaque) *HfText {

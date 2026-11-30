@@ -38,6 +38,8 @@ pub const Text = struct {
         template_source: *const fn (ctx: *anyopaque) []const u8,
         /// Whether an id is a special token (an added token flagged special); null: none are known.
         special: ?*const fn (ctx: *anyopaque, id: u32) bool = null,
+        /// Whether an id is an added token, special or not (a role header the template writes whole); null: special's.
+        added: ?*const fn (ctx: *anyopaque, id: u32) bool = null,
     };
 
     pub fn encode(t: Text, a: Allocator, text: []const u8, add_special: bool) Error![]u32 {
@@ -83,4 +85,30 @@ pub const Text = struct {
         return f(t.ctx, id);
     }
 
+    pub fn isAdded(t: Text, id: u32) bool {
+        const f = t.vtable.added orelse return t.isSpecial(id);
+        return f(t.ctx, id);
+    }
+
 };
+
+test "a role header counts as added when the text says so, else when it is special" {
+    const T = struct {
+        fn special(_: *anyopaque, id: u32) bool {
+            return id == 0;
+        }
+        fn added(_: *anyopaque, id: u32) bool {
+            return id <= 2;
+        }
+        fn vt(with_added: bool) Text.VTable {
+            return .{ .encode = undefined, .decode = undefined, .token_id = undefined, .token_string = undefined, .vocab_size = undefined, .eos_ids = undefined, .render = undefined, .template_source = undefined, .special = special, .added = if (with_added) added else null };
+        }
+    };
+    var ctx: u8 = 0;
+    const with = T.vt(true);
+    const without = T.vt(false);
+    const a: Text = .{ .ctx = &ctx, .vtable = &with };
+    const b: Text = .{ .ctx = &ctx, .vtable = &without };
+    try std.testing.expect(a.isAdded(0) and a.isAdded(2) and !a.isAdded(3) and !a.isSpecial(2));
+    try std.testing.expect(b.isAdded(0) and !b.isAdded(2));
+}

@@ -131,7 +131,7 @@ pub fn markers(srv: *Server, a: Allocator, step: u32) !Plan {
     const cut = for (header, 0..) |t, i| {
         if (i >= user.len or user[i] != t) break i;
     } else null;
-    const special = header.len > 0 and srv.text.isSpecial(header[0]);
+    const special = header.len > 0 and srv.text.isAdded(header[0]);
     return .{ .step = step, .openers = openers, .assistant = if (cut != null and special) header[0 .. cut.? + 1] else &.{} };
 }
 
@@ -140,13 +140,13 @@ fn render(srv: *Server, a: Allocator, talk: []Value, thinking: bool, generation:
     return prompt.renderIds(srv, &cx, .{ .array = talk }, &.{}, thinking, null, generation) catch null;
 }
 
-/// The special tokens every piece of a role starts with.
+/// The added tokens (special or not) every piece of a role starts with.
 fn openersOf(srv: *Server, a: Allocator, pieces: *const [2]std.ArrayList([]const u32)) ![]const u32 {
     var out: std.ArrayList(u32) = .empty;
     for (pieces) |group| {
         if (group.items.len == 0) continue;
         const first = group.items[0][0];
-        if (!srv.text.isSpecial(first)) continue;
+        if (!srv.text.isAdded(first)) continue;
         for (group.items) |p| {
             if (p[0] != first) break;
         } else if (std.mem.indexOfScalar(u32, out.items, first) == null) try out.append(a, first);
