@@ -56,8 +56,7 @@ pub const Plan = struct {
     }
 };
 
-/// A planned family's starts: each resume point (and `cut`) `back` rows earlier floored to `grid`, and every `step`
-/// multiple, so the cuts of any read of `ids` depend on its own tokens only, and a later turn's prompt holds them too.
+/// A gridded plan's starts: each resume point and `cut`, `back` rows earlier, floored to `grid`; every `step` multiple.
 pub fn gridStarts(p: Plan, a: Allocator, ids: []const u32, cut: u32) ![]const u32 {
     if (p.step == 0 or p.grid == 0) return &.{};
     const found = if ((p.openers.len > 0 or p.assistant.len > 0) and ids.len > 1) try p.points(a, ids) else &[_]u32{};
