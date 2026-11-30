@@ -225,7 +225,8 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, dir: []
     st.lanes = lanes_mod.Lanes.init(gpa, st.m);
     // sf-disk: this rank's tier, reconciled with rank 1's before the server takes a request (off: nothing changes)
     try st.lanes.attachDisk();
-    // TF_DS_PLANNED=1: prompts cut and keep states at the server's planned starts (message starts on a 256-row grid)
+    // TF_DS_PLANNED (unset or 1: on; 0: off): prompts cut and keep states at the server's planned starts
+    st.lanes.planned_grid = lanes_mod.plan_grid;
     if (getenv("TF_DS_PLANNED")) |v| st.lanes.planned_grid = if (std.mem.eql(u8, v, "1")) lanes_mod.plan_grid else if (v.len == 0 or std.mem.eql(u8, v, "0")) 0 else return error.BadPlanned;
     if (getenv("TF_DS_FIX_K")) |t| st.lanes.fix_k = std.fmt.parseInt(usize, t, 10) catch return error.BadFixK;
     // TF_DS_FILL_IMAGES=1 (rank 0): prompt passes with images read in slices like text ones (empty, 0: whole)
