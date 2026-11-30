@@ -309,6 +309,28 @@ fn markEnds(marks: []const u32, at: usize) bool {
     return false;
 }
 
+/// TF_DS_PLANNED's grid: the server floors message starts to it (every compressed block whole: ratios 4 and 128).
+pub const plan_grid = 256;
+
+/// A planned pass's next chunk end from `start`: the next planned start, at most chunk_rows on, else the prompt's end.
+fn planEnd(plan: []const u32, start: usize, len: usize) usize {
+    var end = @min(len, start + model.chunk_rows);
+    for (plan) |p| if (p > start and p < end) {
+        end = p;
+        break;
+    };
+    return end;
+}
+
+/// The last planned start at or before `at` (0: none).
+fn planFloor(plan: []const u32, at: usize) usize {
+    var best: usize = 0;
+    for (plan) |p| if (p <= at and p > best) {
+        best = p;
+    };
+    return best;
+}
+
 /// Room left past a kept state's extent while placements fit so, for its conversation's next turn to resume in place.
 pub const growth_rows = 16 * model.chunk_rows;
 
@@ -733,6 +755,7 @@ const Fill = struct {
     away: bool = false, // a cut-in ran since its last chunk: rank 1 hears fill_resume before its next
     gone: bool = false, // released while a cut-in read: it ends when that pass does
     spans: []Span = &.{}, // its image spans past the resume (gpa's; closeFill frees them), set again after a cut-in
+    plan: []const u32 = &.{}, // planned (TF_DS_PLANNED): the request's chunk starts, where it cuts and keeps (the request's)
 };
 
 /// The picture tokens of a pass's spans at or after `at`, and whether `at` lies inside a span (the cut-in's line).
@@ -770,6 +793,7 @@ pub const Lanes = struct {
     seqs: [max_streams]std.ArrayList(i32) = @splat(.empty),
     built: Built = .{},
     prof: ?Profile = null,
+    planned_grid: usize = 0, // TF_DS_PLANNED: kept states on the request's planned starts (this grid); 0: chunk_rows
     fix_k: ?usize = null, // a measurement (tf-dsv41-lanes --fix-k): K drafts a stream, chances 1 to K and 0 past it
     drawn: [ring]u32 = undefined,
     next: u64 = 0,
@@ -1122,12 +1146,23 @@ pub const Lanes = struct {
         }
         // where this pass keeps states: the cache's marks and its last chunk end before the replay (the served lane's
         // kept prompt), each at the chunk end at or before it
-        const last_end = @min(replay, len - 1) / model.chunk_rows * model.chunk_rows;
+        const plan = self.planOf(s);
+        const last_end = if (plan.len > 0) planFloor(plan, @min(replay, len - 1)) else @min(replay, len - 1) / model.chunk_rows * model.chunk_rows;
         // sf-disk: a pass that keeps states writes its finished blocks as it goes (diskStream), unless it is off disk
         if (self.passDisk()) |pass| pass.streaming = if (keepTier(pass, s)) |d| d.passing and s.reuse.hook != null and last_end >= d.settings.min_tokens else false;
         m.fill_seq = seq.items;
         const own: []Span = if (spans.items.len > 0) try gpa.dupe(Span, spans.items) else &.{};
-        self.fill = .{ .s = s, .slot = slot, .base = base, .len = len, .replay = replay, .last_end = last_end, .start = start, .keyed = keyed, .cut = cut, .spans = own };
+        self.fill = .{ .s = s, .slot = slot, .base = base, .len = len, .replay = replay, .last_end = last_end, .start = start, .keyed = keyed, .cut = cut, .spans = own, .plan = plan };
+    }
+
+    /// A planned pass's chunk starts: the request's when TF_DS_PLANNED is on and the prompt has no pictures, else none.
+    fn planOf(self: *const Lanes, s: *const lanes.Stream) []const u32 {
+        return if (self.planned_grid > 0 and s.images.len == 0) s.chunks else &.{};
+    }
+
+    /// Where a kept state may sit: on the planned grid, else at a chunk_rows multiple.
+    fn onGrid(self: *const Lanes, at: usize) bool {
+        return at % (if (self.planned_grid > 0) self.planned_grid else model.chunk_rows) == 0;
     }
 
     /// A pass's fill_begin to rank 1; from then on a paused pass set aside is away (its next chunk resumes it).
@@ -1182,7 +1217,7 @@ pub const Lanes = struct {
             f.start += n;
             const blocks = !f.cut and f.start <= f.last_end and f.start % model.chunk_rows == 0;
             if (self.disk) |d| if (d.streaming and blocks) try self.diskStream(d, f.slot, f.base, f.start, f.last_end);
-            if (f.keyed) if (s.reuse.hook) |k| if (f.start < len and f.start <= f.replay and (f.start == f.last_end or markEnds(s.reuse.marks, f.start))) k.at(k.ptr, s, @intCast(f.start));
+            if (f.keyed) if (s.reuse.hook) |k| if (f.start < len and f.start <= f.replay and (f.start == f.last_end or (if (f.plan.len > 0) std.mem.indexOfScalar(u32, s.reuse.marks, @intCast(f.start)) != null else markEnds(s.reuse.marks, f.start)))) k.at(k.ptr, s, @intCast(f.start));
             if (f.start < len and m.now() - t0 >= budget_ns) {
                 m.joinAhead(); // as rank 1 does at fill_pause: the next chunk reads its Engram rows (pre_read false)
                 try m.stream.synchronize(); // the slice's chunks done, so the round's measured time is the round's own
@@ -1222,7 +1257,7 @@ pub const Lanes = struct {
     fn chunkBegin(self: *Lanes) !ChunkFrame {
         const f = &self.fill.?;
         if (f.away) try self.fillResume();
-        const n = @min(model.chunk_rows, f.len - f.start);
+        const n = if (f.plan.len > 0) planEnd(f.plan, f.start, f.len) - f.start else @min(model.chunk_rows, f.len - f.start);
         const cf: ChunkFrame = .{ .start = f.start, .n = n, .replay = f.replay, .pre_read = self.m.preRead(f.start, n) };
         if (try self.begin(.fill_chunk)) {
             try cf.write(&self.wire, self.gpa);
@@ -1507,7 +1542,7 @@ pub const Lanes = struct {
         if (std.mem.indexOfScalar(*Snap, self.snaps.items, @constCast(sn)) == null) return .dropped;
         if (sn.stale) return .stale;
         if (sn.at == 0 or sn.at >= len) return .short;
-        if (sn.at % model.chunk_rows != 0) return .off_chunk;
+        if (!self.onGrid(sn.at)) return .off_chunk;
         if (sn.at > len -| self.m.cfg.window) return .near_end;
         return null;
     }
@@ -1649,7 +1684,7 @@ pub const Lanes = struct {
         const self = of(ptr);
         const s: *const lanes.Stream = @ptrCast(@alignCast(owner orelse return error.NoStream));
         const l = self.streams.getPtr(s) orelse return error.UnknownStream;
-        if (at == 0 or at % model.chunk_rows != 0 or at > s.prompt_len -| self.m.cfg.window) return error.NotAChunkEnd;
+        if (at == 0 or !self.onGrid(at) or at > s.prompt_len -| self.m.cfg.window) return error.NotAChunkEnd;
         const key = keyOf(s) orelse return error.NoCacheKey; // (a prompt with images and no key keeps nothing)
         const sn = try self.gpa.create(Snap);
         errdefer self.gpa.destroy(sn);
@@ -1786,7 +1821,7 @@ pub const Lanes = struct {
 
     /// Rank 0: a state just kept (snapSave) to disk: the blocks not there yet and its own bytes, rank 1 the same.
     fn diskSave(self: *Lanes, d: *disk_mod.Disk, sn: *const Snap, slot: usize, at: u32) !void {
-        if (d.off or !d.passing or at < d.settings.min_tokens) return;
+        if (d.off or !d.passing or at < d.settings.min_tokens or at % model.chunk_rows != 0) return;
         const k: u32 = at / model.chunk_rows;
         if (k == 0 or k > d.chain.items.len) return;
         const keys = d.chain.items[0..k];
@@ -3937,4 +3972,31 @@ test "keepTier: a pass writes the disk tier only when its stream is persist-elig
 
 test "a failed pair ends rank 0 with status 3 even when an atexit handler never returns" {
     try std.testing.expectEqual(@as(?u8, pair_exit.code), try pair_exit.statusUnderHeldFini(failedPairThenServe, 5000));
+}
+
+test "a planned pass cuts at every planned start and at most chunk_rows on, so a resumed read cuts as a fresh one" {
+    const c = model.chunk_rows;
+    const plan = [_]u32{ 256, 1280, 2048, 3072, 4096 };
+    const len = 5000;
+    var fresh: [16]usize = undefined;
+    var nf: usize = 0;
+    var at: usize = 0;
+    while (at < len) : (nf += 1) {
+        at = planEnd(&plan, at, len);
+        fresh[nf] = at;
+    }
+    try std.testing.expectEqualSlices(usize, &.{ 256, 1280, 2048, 3072, 4096, 5000 }, fresh[0..nf]);
+    for (plan, 0..) |p, i| {
+        var r = @as(usize, p);
+        var k: usize = i + 1;
+        while (r < len) : (k += 1) {
+            r = planEnd(&plan, r, len);
+            try std.testing.expectEqual(fresh[k], r);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, c), planEnd(&.{3000}, 0, len)); // a gap past chunk_rows cuts at it
+    try std.testing.expectEqual(@as(usize, 100), planEnd(&.{}, 0, 100));
+    try std.testing.expectEqual(@as(usize, 3072), planFloor(&plan, 4000));
+    try std.testing.expectEqual(@as(usize, 0), planFloor(&plan, 255));
+    try std.testing.expect(plan_grid % 128 == 0 and c % plan_grid == 0); // whole compressed blocks; chunk ends on it
 }

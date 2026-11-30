@@ -49,6 +49,11 @@ fn chipClass(a: Allocator, arch: []const u8) ?[]const u8 {
     return std.fmt.allocPrint(a, "amd-{s}", .{base}) catch null;
 }
 
+/// A family's planned state grid (its Snaps.grid; 0: none, the family cuts its own prompts).
+fn planGrid(sn: anytype) u32 {
+    return if (@hasField(@TypeOf(sn), "grid")) sn.grid else 0;
+}
+
 fn getenv(name: [:0]const u8) ?[]const u8 {
     return std.mem.span(std.c.getenv(name) orelse return null);
 }
@@ -394,7 +399,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
         const want: u64 = @intFromFloat((o.prompt_cache_gib orelse 0.5) * gib);
         if (want > 0) {
             h.snap_vt = .{ .bytes = sn.bytes, .save = sn.save, .restore = sn.restore, .drop = sn.drop, .resumes = if (@hasField(@TypeOf(sn), "resumes")) sn.resumes else null, .live = if (@hasField(@TypeOf(sn), "live")) sn.live else null };
-            h.cache = api.prompt_cache.Store.init(gpa, .{ .ptr = sn.ptr, .vtable = &h.snap_vt }, .{ .tail = if (@hasField(@TypeOf(sn), "tail")) sn.tail else 0 }, want);
+            h.cache = api.prompt_cache.Store.init(gpa, .{ .ptr = sn.ptr, .vtable = &h.snap_vt }, .{ .tail = if (@hasField(@TypeOf(sn), "tail")) sn.tail else 0, .planned = planGrid(sn) > 0 }, want);
             h.cache_images = @hasField(@TypeOf(loaded), "cache_images") and loaded.cache_images;
         }
     };
@@ -404,7 +409,14 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
     const structures = if (@hasField(@TypeOf(loaded), "structures")) loaded.structures else false;
     // the window the family can actually hold (a request's extent is rounded up past its tokens), else --context
     const served_window: i64 = if (@hasField(@TypeOf(loaded), "context_window")) (if (loaded.context_window) |w| @intCast(w) else window) else window;
-    try h.serve(io, loaded.facts, loaded.rows, .{ .lanes = streams, .context_window = @intCast(served_window), .startup = h.startup, .efforts = familyEfforts(F), .vision = vision, .structures = structures, .top_k_max = if (@hasDecl(F, "top_k_max")) F.top_k_max else 0, .needs_top_k = @hasDecl(F, "needs_top_k") and F.needs_top_k }, .{ .ctx = loaded.ctx, .text = F.explain }, if (@hasDecl(F, "failed")) &F.failed else null);
+    // a planned family's chunk starts come from the server (message starts on its grid, and every prompt_rows multiple)
+    var grid: u32 = 0;
+    var back: u32 = 0;
+    if (@hasField(@TypeOf(loaded), "snaps")) if (loaded.snaps) |sn| if (h.cache != null) {
+        grid = planGrid(sn);
+        back = if (@hasField(@TypeOf(sn), "tail")) sn.tail else 0;
+    };
+    try h.serve(io, loaded.facts, loaded.rows, .{ .prefill_step = if (grid > 0) F.prompt_rows else 0, .plan_align = grid, .plan_back = back, .lanes = streams, .context_window = @intCast(served_window), .startup = h.startup, .efforts = familyEfforts(F), .vision = vision, .structures = structures, .top_k_max = if (@hasDecl(F, "top_k_max")) F.top_k_max else 0, .needs_top_k = @hasDecl(F, "needs_top_k") and F.needs_top_k }, .{ .ctx = loaded.ctx, .text = F.explain }, if (@hasDecl(F, "failed")) &F.failed else null);
     opened = true;
     // raw_exit: the OpenMP runtime hipBLAS brought stays loaded after the close, and its fini faults in libc exit()
     return .{ .engine = h.host.engine(), .close = Host.close, .ctx = h, .raw_exit = true };

@@ -146,7 +146,9 @@ pub const Server = struct {
         }
         if (srv.info.prefill_step > 0) {
             srv.chunks = try chunk_plan.markers(srv, a, srv.info.prefill_step);
-            log.line("prompt chunks of up to {d},{d:0>3} tokens, cut at replies {d}+ tokens apart", .{ srv.info.prefill_step / 1000, srv.info.prefill_step % 1000, srv.chunks.min_chunk });
+            srv.chunks.grid = srv.info.plan_align;
+            srv.chunks.back = srv.info.plan_back;
+            if (srv.chunks.grid > 0) log.line("prompt chunks cut at every {d} tokens and at message starts {d} back on a {d}-token grid", .{ srv.info.prefill_step, srv.chunks.back, srv.chunks.grid }) else log.line("prompt chunks of up to {d},{d:0>3} tokens, cut at replies {d}+ tokens apart", .{ srv.info.prefill_step / 1000, srv.info.prefill_step % 1000, srv.chunks.min_chunk });
         }
         return srv;
     }

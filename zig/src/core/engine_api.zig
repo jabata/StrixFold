@@ -135,6 +135,10 @@ pub const Info = struct {
     needs_top_k: bool = false,
     /// Prompt rows a prefill chunk at most, for the server's chunk starts (0: the engine cuts prompts itself).
     prefill_step: u32 = 0,
+    /// A planned family's state grid: the server floors each message start, `plan_back` rows earlier, to a multiple of
+    /// `plan_align` and adds every `prefill_step` multiple, so every read of a prompt cuts alike (0: starts as planned).
+    plan_align: u32 = 0,
+    plan_back: u32 = 0,
     /// A prompt pass reads this long between rounds while other streams decode (0: a whole pass at once).
     fill_slice_ns: u64 = 0,
     /// A prompt with at most this many tokens to read, no images, reads whole between a paused pass's slices (0: none).

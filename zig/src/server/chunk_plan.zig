@@ -13,6 +13,8 @@ pub const Plan = struct {
     openers: []const u32 = &.{}, // the special tokens that open any message
     assistant: []const u32 = &.{}, // the tokens that open an assistant message
     min_chunk: u32 = 256,
+    grid: u32 = 0, // nonzero: gridStarts (Info.plan_align)
+    back: u32 = 0, // Info.plan_back
 
     /// Resume points: every assistant message's start, and the second message's.
     fn points(p: Plan, a: Allocator, ids: []const u32) ![]u32 {
@@ -53,6 +55,25 @@ pub const Plan = struct {
         }
     }
 };
+
+/// A planned family's starts: each resume point (and `cut`) `back` rows earlier floored to `grid`, and every `step`
+/// multiple, so the cuts of any read of `ids` depend on its own tokens only, and a later turn's prompt holds them too.
+pub fn gridStarts(p: Plan, a: Allocator, ids: []const u32, cut: u32) ![]const u32 {
+    if (p.step == 0 or p.grid == 0) return &.{};
+    const found = if ((p.openers.len > 0 or p.assistant.len > 0) and ids.len > 1) try p.points(a, ids) else &[_]u32{};
+    var out: std.ArrayList(u32) = .empty;
+    for (found) |q| try out.append(a, (q -| p.back) / p.grid * p.grid);
+    if (cut > 0) try out.append(a, (cut -| p.back) / p.grid * p.grid);
+    var g: usize = p.step;
+    while (g < ids.len) : (g += p.step) try out.append(a, @intCast(g));
+    std.mem.sort(u32, out.items, {}, std.sort.asc(u32));
+    var n: usize = 0;
+    for (out.items) |q| if (q > 0 and q < ids.len and (n == 0 or out.items[n - 1] != q)) {
+        out.items[n] = q;
+        n += 1;
+    };
+    return out.items[0..n];
+}
 
 /// `starts` with `cut` too: a state kept just before a conversation's own text reads only shared tokens.
 pub fn withCut(a: Allocator, starts: []const u32, cut: u32, len: usize, min_chunk: u32) ![]const u32 {
@@ -166,4 +187,23 @@ test "chunk starts match PrefillPlan.chunks" {
     try std.testing.expectEqualSlices(u32, &.{ 8, 14, 22, 28 }, try (Plan{ .step = 8, .openers = &.{10}, .assistant = &.{ 10, 7 }, .min_chunk = 4 }).starts(a, &talk));
     try std.testing.expectEqualSlices(u32, &.{ 8, 16 }, try (Plan{ .step = 8 }).starts(a, &ids));
     try std.testing.expectEqualSlices(u32, &.{}, try (Plan{}).starts(a, &ids));
+}
+
+test "grid starts: message starts floored back to the grid and every step, the same below a later turn's" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p: Plan = .{ .step = 2048, .openers = &.{7}, .assistant = &.{9}, .grid = 256, .back = 128 };
+    var ids: [5000]u32 = @splat(1);
+    ids[0] = 7; // the system message
+    ids[600] = 7; // the second message
+    ids[1500] = 9; // a reply
+    ids[3300] = 9; // the next reply (the earlier turn's generation prompt)
+    try std.testing.expectEqualSlices(u32, &.{ 256, 1280, 2048, 3072, 4096 }, try gridStarts(p, a, &ids, 599));
+    // the earlier turn ends with its generation prompt at 3300: its starts are the later turn's below its last
+    const earlier = try gridStarts(p, a, ids[0..3302], 599);
+    try std.testing.expectEqualSlices(u32, &.{ 256, 1280, 2048, 3072 }, earlier);
+    try std.testing.expect(earlier[earlier.len - 1] <= 3302 - p.back); // its last start keeps a state (the window past it)
+    try std.testing.expectEqualSlices(u32, &.{}, try gridStarts(.{ .step = 2048, .grid = 0 }, a, &ids, 0));
+    try std.testing.expectEqualSlices(u32, &.{ 2048, 4096 }, try gridStarts(.{ .step = 2048, .grid = 256, .back = 128 }, a, &ids, 0));
 }

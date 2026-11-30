@@ -226,7 +226,7 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
         .history_len = @intCast(rendered.history_len),
         .shared_prefixes = shared.items,
         // a cut just before the conversation's own text: fresh sessions resume their whole harness
-        .chunks = try chunk_plan.withCut(a, try srv.chunks.starts(a, rendered.ids), if (srv.chunks.step > 0) @intCast(@max(system_len, 1) - 1) else 0, rendered.ids.len, srv.chunks.min_chunk),
+        .chunks = if (srv.chunks.grid > 0) try chunk_plan.gridStarts(srv.chunks, a, rendered.ids, @intCast(@max(system_len, 1) - 1)) else try chunk_plan.withCut(a, try srv.chunks.starts(a, rendered.ids), if (srv.chunks.step > 0) @intCast(@max(system_len, 1) - 1) else 0, rendered.ids.len, srv.chunks.min_chunk),
         .tools_json = if (input.tools.len > 0) try json.stringify(a, .{ .array = @constCast(input.tools) }, .{ .ascii = false }) else "",
         // the server's own passes for this request (compaction's notes) carry the same field
         .cache_persist = if (f.field("cache_persist")) |v| v == .bool and v.bool else true,

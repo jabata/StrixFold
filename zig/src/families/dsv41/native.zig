@@ -103,6 +103,8 @@ pub const Snaps = struct {
     drop: *const fn (*anyopaque, *anyopaque) void,
     /// Rows a resumed prompt pass must still run past a kept state (core/prompt_cache Rules.tail).
     tail: u32 = 0,
+    /// Nonzero: states only on the request's planned chunk starts (Rules.planned), floored to this many rows.
+    grid: u32 = 0,
     /// Whether a kept state restores for a prompt of this many tokens, and whether it still holds its rows.
     resumes: *const fn (*anyopaque, *anyopaque, u32) bool,
     live: *const fn (*anyopaque, *anyopaque) bool,
@@ -223,6 +225,8 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, dir: []
     st.lanes = lanes_mod.Lanes.init(gpa, st.m);
     // sf-disk: this rank's tier, reconciled with rank 1's before the server takes a request (off: nothing changes)
     try st.lanes.attachDisk();
+    // TF_DS_PLANNED=1: prompts cut and keep states at the server's planned starts (message starts on a 256-row grid)
+    if (getenv("TF_DS_PLANNED")) |v| st.lanes.planned_grid = if (std.mem.eql(u8, v, "1")) lanes_mod.plan_grid else if (v.len == 0 or std.mem.eql(u8, v, "0")) 0 else return error.BadPlanned;
     if (getenv("TF_DS_FIX_K")) |t| st.lanes.fix_k = std.fmt.parseInt(usize, t, 10) catch return error.BadFixK;
     // TF_DS_FILL_IMAGES=1 (rank 0): prompt passes with images read in slices like text ones (empty, 0: whole)
     st.lanes.fill_images = try fillImagesOf(getenv("TF_DS_FILL_IMAGES"));
@@ -267,7 +271,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, dir: []
     };
     // the pool is the model's (preallocated): a stream takes no device memory of its own
     const L = lanes_mod.Lanes;
-    const snaps: Snaps = .{ .ptr = &st.lanes, .bytes = L.snapBytesFn, .save = L.snapSaveFn, .restore = L.snapRestoreFn, .drop = L.snapDropFn, .resumes = L.snapResumesFn, .live = L.snapLiveFn, .tail = @intCast(st.m.cfg.window) };
+    const snaps: Snaps = .{ .ptr = &st.lanes, .bytes = L.snapBytesFn, .save = L.snapSaveFn, .restore = L.snapRestoreFn, .drop = L.snapDropFn, .resumes = L.snapResumesFn, .live = L.snapLiveFn, .tail = @intCast(st.m.cfg.window), .grid = @intCast(st.lanes.planned_grid) };
     return .{ .backend = st.lanes.backend(), .facts = st.lanes.facts(), .rows = @intCast(st.m.eng.round_rows), .stream_bytes = 0, .ctx = st, .deinit = deinitFn, .snaps = snaps, .cache_images = true, .vision = hook, .structures = st.vocab != null, .context_window = lanes_mod.usableContext(st.m.context_cap, st.m.eng.round_rows) };
 }
 
