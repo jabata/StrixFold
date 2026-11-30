@@ -16,9 +16,9 @@ pub fn split(g: u32, world: u32) !plan.Split {
 }
 
 /// How long each side waits for the other to link: rank 1 retries its connect while rank 0 loads, rank 0 waits for
-/// each follower's connect after its own load (the ranks load at the same time: a follower that has not connected
-/// within this has died or hung, and rank 0's open fails rather than waiting forever, U47).
-pub const link_wait_s = 120;
+/// each follower's connect after its own load (a busy drive can slow one side's load by minutes: a follower that has
+/// not connected within this has died or hung, and rank 0's open fails rather than waiting forever, U47).
+pub const link_wait_s = 360;
 
 pub const Fan = struct {
     links: [3]?Link = .{ null, null, null },
