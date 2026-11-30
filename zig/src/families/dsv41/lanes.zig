@@ -4000,3 +4000,45 @@ test "a planned pass cuts at every planned start and at most chunk_rows on, so a
     try std.testing.expectEqual(@as(usize, 0), planFloor(&plan, 255));
     try std.testing.expect(plan_grid % 128 == 0 and c % plan_grid == 0); // whole compressed blocks; chunk ends on it
 }
+
+test "a planned text pass's chunk frames end at its planned starts; with pictures or TF_DS_PLANNED off, at chunk_rows" {
+    const gpa = std.testing.allocator;
+    const c = model.chunk_rows;
+    var m0: Model = undefined;
+    var cfg: std.meta.Child(@TypeOf(m0.eng.c)) = undefined;
+    var w: std.meta.Child(@TypeOf(m0.eng.w)) = undefined;
+    var rings = [_]u64{1 << 20};
+    var views: [1]u64 = undefined;
+    passModel(&m0, &cfg, &w, &rings, &views);
+    var ln: Lanes = .{ .gpa = gpa, .m = &m0, .peer = null, .planned_grid = plan_grid };
+    const plan = [_]u32{ 256, 1280, 2048, 3072, 4096 };
+    const len = 5000;
+    var s: lanes.Stream = undefined;
+    s.images = &.{};
+    s.chunks = &plan;
+    s.prompt_len = len;
+    try std.testing.expectEqualSlices(u32, &plan, ln.planOf(&s));
+    try std.testing.expect(ln.onGrid(1280) and !ln.onGrid(1300));
+    const last_end = planFloor(ln.planOf(&s), len - 128);
+    try std.testing.expectEqual(@as(usize, 4096), last_end);
+    ln.fill = .{ .s = &s, .slot = 0, .base = 0, .len = len, .replay = len - 128, .last_end = last_end, .start = 0, .keyed = true, .plan = ln.planOf(&s) };
+    var ends: [8]usize = undefined;
+    var k: usize = 0;
+    while (ln.fill.?.start < len) : (k += 1) {
+        const cf = try ln.chunkBegin();
+        try std.testing.expectEqual(ln.fill.?.start, cf.start);
+        ln.fill.?.start += cf.n;
+        ends[k] = ln.fill.?.start;
+    }
+    try std.testing.expectEqualSlices(usize, &.{ 256, 1280, 2048, 3072, 4096, 5000 }, ends[0..k]);
+    // off, or a prompt with pictures: chunk_rows chunks and kept states on its multiples only
+    const pic = [_]lanes.stream.Image{.{ .at = 10, .tokens = 4, .bytes = "" }};
+    s.images = &pic;
+    try std.testing.expectEqual(@as(usize, 0), ln.planOf(&s).len);
+    s.images = &.{};
+    ln.planned_grid = 0;
+    try std.testing.expectEqual(@as(usize, 0), ln.planOf(&s).len);
+    try std.testing.expect(ln.onGrid(c) and !ln.onGrid(1280));
+    ln.fill = .{ .s = &s, .slot = 0, .base = 0, .len = len, .replay = len - 128, .last_end = 2 * c, .start = 0, .keyed = true };
+    try std.testing.expectEqual(@as(u32, c), (try ln.chunkBegin()).n);
+}
