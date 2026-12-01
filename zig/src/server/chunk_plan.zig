@@ -15,6 +15,7 @@ pub const Plan = struct {
     min_chunk: u32 = 256,
     grid: u32 = 0, // nonzero: gridStarts (Info.plan_align)
     back: u32 = 0, // Info.plan_back
+    gap: u32 = 0, // Info.plan_gap: message starts closer than this after the last kept start go (step multiples stay)
 
     /// Resume points: every assistant message's start, and the second message's.
     fn points(p: Plan, a: Allocator, ids: []const u32) ![]u32 {
@@ -68,6 +69,8 @@ pub fn gridStarts(p: Plan, a: Allocator, ids: []const u32, cut: u32) ![]const u3
     std.mem.sort(u32, out.items, {}, std.sort.asc(u32));
     var n: usize = 0;
     for (out.items) |q| if (q > 0 and q < ids.len and (n == 0 or out.items[n - 1] != q)) {
+        // left to right (a start depends only on those below it); the first start (the system cut) always stays
+        if (n > 0 and q % p.step != 0 and q - out.items[n - 1] < p.gap) continue;
         out.items[n] = q;
         n += 1;
     };
@@ -205,4 +208,31 @@ test "grid starts: message starts floored back to the grid and every step, the s
     try std.testing.expect(earlier[earlier.len - 1] <= 3302 - p.back); // its last start keeps a state (the window past it)
     try std.testing.expectEqualSlices(u32, &.{}, try gridStarts(.{ .step = 2048, .grid = 0 }, a, &ids, 0));
     try std.testing.expectEqualSlices(u32, &.{ 2048, 4096 }, try gridStarts(.{ .step = 2048, .grid = 256, .back = 128 }, a, &ids, 0));
+}
+
+test "grid starts with a gap: message starts close after the last kept start go, step multiples stay, shorter turns agree" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p: Plan = .{ .step = 2048, .openers = &.{7}, .assistant = &.{9}, .grid = 256, .back = 128, .gap = 1024 };
+    var ids: [7000]u32 = @splat(1);
+    ids[0] = 7; // the system message
+    ids[600] = 7; // the second message: 256
+    ids[1500] = 9; // 1280: only 1,024 past 256, kept
+    ids[2500] = 9; // 2304: 256 past the step multiple, dropped
+    ids[3700] = 9; // 3328: 1,280 past 2048, kept
+    ids[4400] = 9; // 4096 + 128 -> 4096 itself (a step multiple)
+    ids[5900] = 9; // 5632: 1,536 past 4096, kept
+    try std.testing.expectEqualSlices(u32, &.{ 256, 1280, 2048, 3328, 4096, 5632, 6144 }, try gridStarts(p, a, &ids, 599));
+    // without the gap the dropped start is there
+    var p0 = p;
+    p0.gap = 0;
+    try std.testing.expectEqualSlices(u32, &.{ 256, 1280, 2048, 2304, 3328, 4096, 5632, 6144 }, try gridStarts(p0, a, &ids, 599));
+    // every earlier turn's starts are the full prompt's below its end
+    const full = try gridStarts(p, a, &ids, 599);
+    for ([_]usize{ 1502, 2502, 3702, 5902 }) |end| {
+        const part = try gridStarts(p, a, ids[0..end], 599);
+        try std.testing.expectEqualSlices(u32, full[0..part.len], part);
+        if (part.len < full.len) try std.testing.expect(full[part.len] >= end);
+    }
 }
