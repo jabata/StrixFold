@@ -1597,7 +1597,7 @@ fn engramCache(gpa: std.mem.Allocator, io: std.Io, tables: *const engram_io.Tabl
     return engram_cache.RowCache.init(gpa, io, mib << 20, rw, rs, cap);
 }
 
-test "Model.open sets every field that has a default: it starts from undefined, so defaults never apply" {
+test "Model.open sets every field that has a default at its top level: it starts from undefined, so defaults never apply" {
     const src = @embedFile("model.zig");
     const decl_at = std.mem.indexOf(u8, src, "pub const Model = struct {").?;
     const open_at = std.mem.indexOfPos(u8, src, decl_at, "    pub fn open(").?;
@@ -1612,7 +1612,7 @@ test "Model.open sets every field that has a default: it starts from undefined, 
         if (eq < colon or std.mem.startsWith(u8, std.mem.trimStart(u8, line[eq + 3 ..], " "), "undefined")) continue;
         const name = line[4..colon];
         if (std.mem.indexOfScalar(u8, name, ' ') != null) continue;
-        const set = try std.fmt.bufPrint(&buf, "m.{s} =", .{name});
+        const set = try std.fmt.bufPrint(&buf, "\n        m.{s} =", .{name}); // at open's top level, not in a branch
         if (std.mem.indexOf(u8, body, set) == null) {
             std.debug.print("Model.open never sets {s}\n", .{name});
             return error.FieldNeverSet;
