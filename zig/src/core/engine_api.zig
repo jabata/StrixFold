@@ -139,7 +139,7 @@ pub const Info = struct {
     plan_align: u32 = 0,
     /// With plan_align: rows each message start moves back before its floor (the family's window).
     plan_back: u32 = 0,
-    /// With plan_align: a message start closer than this after the last start kept is dropped (prefill_step multiples stay).
+    /// With plan_align: a message start nearer than this past the last kept start is not cut (step multiples stay).
     plan_gap: u32 = 0,
     /// A prompt pass reads this long between rounds while other streams decode (0: a whole pass at once).
     fill_slice_ns: u64 = 0,
