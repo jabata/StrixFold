@@ -416,8 +416,8 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
         grid = planGrid(sn);
         back = if (@hasField(@TypeOf(sn), "tail")) sn.tail else 0;
     };
-    // TF_DS_PLANNED_GAP: message starts closer than this after the last kept start are not cut (unset: every one)
-    const gap: u32 = if (grid > 0) (envNumber(getenv("TF_DS_PLANNED_GAP")) catch return error.BadPlannedGap) orelse 0 else 0;
+    // TF_DS_PLANNED_GAP: message starts closer than this after the last kept start are not cut (unset 1024, 0 none)
+    const gap: u32 = if (grid > 0) (envNumber(getenv("TF_DS_PLANNED_GAP")) catch return error.BadPlannedGap) orelse 1024 else 0;
     try h.serve(io, loaded.facts, loaded.rows, .{ .prefill_step = if (grid > 0) F.prompt_rows else 0, .plan_align = grid, .plan_back = back, .plan_gap = gap, .lanes = streams, .context_window = @intCast(served_window), .startup = h.startup, .efforts = familyEfforts(F), .vision = vision, .structures = structures, .top_k_max = if (@hasDecl(F, "top_k_max")) F.top_k_max else 0, .needs_top_k = @hasDecl(F, "needs_top_k") and F.needs_top_k }, .{ .ctx = loaded.ctx, .text = F.explain }, if (@hasDecl(F, "failed")) &F.failed else null);
     opened = true;
     // raw_exit: the OpenMP runtime hipBLAS brought stays loaded after the close, and its fini faults in libc exit()
