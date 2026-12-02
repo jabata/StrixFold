@@ -266,6 +266,19 @@ test "planned with a step: the history's last step start is kept too, so a longe
     try std.testing.expectEqual(@as(u32, 8), s.find(&t2, &.{ 4, 8, 12 }).?.at);
 }
 
+test "planned with a step and a tail: the step line is the last one a pass reaches (len - tail), not past it" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Fake = .{ .gpa = gpa };
+    var s = Store.init(gpa, f.snapshots(), .{ .planned = true, .min_prompt = 0, .min_gap = 1, .step = 4, .tail = 3 }, 1 << 20);
+    defer s.deinit();
+    const t1 = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13 };
+    const p = try s.begin(a, &t1, 12, &.{}, &.{ 4, 8, 12 }, null);
+    try std.testing.expectEqualSlices(u32, &.{ 8, 12 }, p.marks); // 12 is past 13 - 3: the step line 8 below it
+}
+
 test "eviction frees a conversation's superseded state first, then the oldest; a state past the budget is refused" {
     const gpa = std.testing.allocator;
     var arena: std.heap.ArenaAllocator = .init(gpa);

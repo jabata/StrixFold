@@ -326,7 +326,9 @@ pub const Store = struct {
         var want: std.ArrayList(u32) = .empty;
         defer want.deinit(a);
         try want.append(a, history_len);
-        if (s.rules.planned and s.rules.step > 0) try want.append(a, history_len / s.rules.step * s.rules.step);
+        // (the step line a pass reaches: none past the prompt's last `tail` rows, where no pass keeps a state)
+        const reach: u32 = @min(history_len, @as(u32, @intCast(prompt.len)) -| s.rules.tail);
+        if (s.rules.planned and s.rules.step > 0) try want.append(a, reach / s.rules.step * s.rules.step);
         if (previous.len > 0) {
             const stable: u32 = @intCast(std.mem.indexOfDiff(u32, previous, prompt) orelse @min(previous.len, prompt.len));
             if (stable > 0 and stable < history_len and stable >= history_len / 2) try want.append(a, stable);
