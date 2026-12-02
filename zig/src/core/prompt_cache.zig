@@ -56,6 +56,8 @@ pub const Rules = struct {
     planned: bool = false,
     /// A mark other than the history's is kept only this far from every other mark and the resume point.
     min_gap: u32 = 256,
+    /// Planned: the plan's fixed step (every prompt cuts at its multiples); the history's last one is kept too (0 off).
+    step: u32 = 0,
     /// Shorter prompts keep nothing: below it a mark's extra prompt call costs more than a later turn's reuse saves.
     min_prompt: u32 = 4096,
     /// Rows a resumed pass must still run past its state (DeepSeek's window): find passes over a state nearer the end.
@@ -324,6 +326,7 @@ pub const Store = struct {
         var want: std.ArrayList(u32) = .empty;
         defer want.deinit(a);
         try want.append(a, history_len);
+        if (s.rules.planned and s.rules.step > 0) try want.append(a, history_len / s.rules.step * s.rules.step);
         if (previous.len > 0) {
             const stable: u32 = @intCast(std.mem.indexOfDiff(u32, previous, prompt) orelse @min(previous.len, prompt.len));
             if (stable > 0 and stable < history_len and stable >= history_len / 2) try want.append(a, stable);

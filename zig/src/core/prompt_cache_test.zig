@@ -250,6 +250,22 @@ test "planned families resume and keep only at the request's chunk starts" {
     try std.testing.expectEqual(@as(u32, 6), s.find(&.{ 1, 2, 3, 4, 5, 6, 7, 9 }, &.{ 4, 6 }).?.at);
 }
 
+test "planned with a step: the history's last step start is kept too, so a longer last message resumes there" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Fake = .{ .gpa = gpa };
+    var s = Store.init(gpa, f.snapshots(), .{ .planned = true, .min_prompt = 0, .min_gap = 1, .step = 4 }, 1 << 20);
+    defer s.deinit();
+    const t1 = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    const p = try s.begin(a, &t1, 11, &.{}, &.{ 4, 8, 10 }, null);
+    try std.testing.expectEqualSlices(u32, &.{ 8, 10 }, p.marks); // the end's start 10 and the step line 8 below it
+    _ = f.pass(&s, &t1, p);
+    const t2 = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 77, 78, 79, 80, 81, 82 }; // the same message, more text
+    try std.testing.expectEqual(@as(u32, 8), s.find(&t2, &.{ 4, 8, 12 }).?.at);
+}
+
 test "eviction frees a conversation's superseded state first, then the oldest; a state past the budget is refused" {
     const gpa = std.testing.allocator;
     var arena: std.heap.ArenaAllocator = .init(gpa);
