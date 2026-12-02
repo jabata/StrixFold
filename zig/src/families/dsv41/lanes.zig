@@ -1271,7 +1271,10 @@ pub const Lanes = struct {
     fn closeFill(self: *Lanes) void {
         self.m.joinAhead();
         self.m.fill_seq = &.{};
-        if (self.passDisk()) |d| d.endPass();
+        if (self.passDisk()) |d| {
+            d.endPass();
+            publishDisk(d);
+        }
         if (self.fill) |f| self.gpa.free(f.spans);
         self.fill = null;
         self.unhold();
@@ -1728,6 +1731,7 @@ pub const Lanes = struct {
             return;
         };
         self.disk = d;
+        publishDisk(d);
     }
 
     /// The startup reconcile: rank 0's states on disk to rank 1, which answers which it has; both keep only those.
@@ -2421,6 +2425,23 @@ var watch_stop: peer_watch.Stop = .init(false);
 
 fn peerGone() void {
     ended(error.PeerDown);
+}
+
+/// sf-disk's counts (hits, misses, saved, skipped, failed, evicted) and bytes as of rank 0's last prompt pass.
+var disk_counts: [7]std.atomic.Value(u64) = @splat(.init(0));
+var disk_seen: std.atomic.Value(bool) = .init(false);
+
+fn publishDisk(d: *const disk_mod.Disk) void {
+    const c = d.tier.counts;
+    for ([_]u64{ c.hits, c.misses, c.saved, c.skipped, c.failed, c.evicted, d.tier.bytes }, &disk_counts) |v, *x| x.store(v, .monotonic);
+    disk_seen.store(true, .release);
+}
+
+/// sf-disk's counts as of rank 0's last prompt pass (any thread); false before the tier opened on rank 0.
+pub fn diskCounts(out: *[7]u64) bool {
+    if (!disk_seen.load(.acquire)) return false;
+    for (out, &disk_counts) |*o, *x| o.* = x.load(.monotonic);
+    return true;
 }
 
 /// Whether ended() saw the pair fail: rank 0 exits within half a second.
