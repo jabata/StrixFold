@@ -150,7 +150,7 @@ const Rig = struct {
         r.target = .{ .gpa = gpa, .prefill_chunks = n, .slice_chunks = 1 };
         r.clock = .{};
         r.core = lanes.Engine.init(gpa, &r.cfg, r.target.backend(), r.clock.clock());
-        r.seen = .{ .target = &r.target };
+        r.seen = .{ .target = &r.target, .core = &r.core };
         r.target.prefill_hook = Seen.hook;
         r.target.prefill_hook_ctx = &r.seen;
         r.host = LaneHost.init(gpa, std.testing.io, &r.core, .{ .lanes = 3, .fill_slice_ns = std.time.ns_per_s, .fill_cut_in = cut_in, .fill_rounds = rounds });
@@ -574,11 +574,9 @@ test "between a paused pass's slices the decoding stream runs fill_rounds rounds
         var r: Rig = undefined;
         try r.startRounds(0, chunks, k);
         defer r.deinit();
-        r.seen.core = &r.core;
         try r.begin(6);
         try std.testing.expectEqual(@as(?Reason, Reason.length), r.seen.waitDone(2));
-        const q = &r.seen;
-        for (1..4) |i| try std.testing.expectEqual(@as(u64, k), q.long_rounds[i] - q.long_rounds[i - 1]);
+        for (1..4) |i| try std.testing.expectEqual(@as(u64, k), r.seen.long_rounds[i] - r.seen.long_rounds[i - 1]);
         try r.end();
     }
 }
@@ -589,15 +587,12 @@ test "with fill_rounds k a cut-in decodes k rounds a pause too, so it ends k tim
         var r: Rig = undefined;
         try r.startRounds(8, chunks, k);
         defer r.deinit();
-        r.seen.core = &r.core;
         r.seen.short_request = .{ .prompt = &short, .max_tokens = 7 };
         try r.begin(6);
-        try std.testing.expectEqual(@as(?Reason, Reason.length), r.seen.waitDone(3));
-        try std.testing.expectEqual(@as(?Reason, Reason.length), r.seen.waitDone(2));
-        const q = &r.seen;
-        for (1..4) |i| try std.testing.expectEqual(@as(u64, k), q.long_rounds[i] - q.long_rounds[i - 1]);
-        try std.testing.expectEqual(@as(usize, 7), q.tokens[3].items.len);
-        at_done[ki] = q.long_at_short_done.?;
+        for ([_]usize{ 3, 2 }) |n| try std.testing.expectEqual(@as(?Reason, Reason.length), r.seen.waitDone(n));
+        for (1..4) |i| try std.testing.expectEqual(@as(u64, k), r.seen.long_rounds[i] - r.seen.long_rounds[i - 1]);
+        try std.testing.expectEqual(@as(usize, 7), r.seen.tokens[3].items.len);
+        at_done[ki] = r.seen.long_at_short_done.?;
         try r.end();
     }
     // one round a pause: the short's 6 tokens after its first take 6 pauses; three rounds a pause: 2
