@@ -268,13 +268,37 @@ pub const LaneHost = struct {
         h.wake.signal(h.io);
     }
 
-    /// The first queued job its backend can take now (the lock held): an image job waits for its encode, others pass.
+    /// The job to admit (the lock held): the first ready, or with admit_short its class's first with that few to read.
     fn firstReady(h: *LaneHost) ?usize {
-        for (h.queued.items, 0..) |job, i| {
-            const x = h.encoder(job.request) orelse return i;
-            if (x.ready(x.ctx, job.request.images)) return i;
+        const first = for (h.queued.items, 0..) |job, i| {
+            if (h.ready(job)) break i;
+        } else return null;
+        const most = h.info_.admit_short;
+        if (most == 0) return first;
+        const head = h.queued.items[first];
+        for (h.queued.items[first..], first..) |job, i| {
+            if (job.request.background != head.request.background) break;
+            if (h.ready(job) and h.toRead(job) <= most) return i;
         }
-        return null;
+        return first;
+    }
+
+    /// Whether the backend can take any queued job now (the lock held).
+    fn anyReady(h: *LaneHost) bool {
+        for (h.queued.items) |job| if (h.ready(job)) return true;
+        return false;
+    }
+
+    /// Whether the backend can take the job now: an image job waits for its encode.
+    fn ready(h: *LaneHost, job: *const Job) bool {
+        const x = h.encoder(job.request) orelse return true;
+        return x.ready(x.ctx, job.request.images);
+    }
+
+    /// A queued job's tokens to read past the longest state kept under its salt (peeked; a prompt with images: all).
+    fn toRead(h: *LaneHost, job: *const Job) usize {
+        if (job.request.images.len > 0) return job.request.prompt.len;
+        return h.cutInSize(job.request);
     }
 
     fn cancelFn(ctx: *anyopaque, id: Id) void {
@@ -806,7 +830,7 @@ pub const LaneHost = struct {
                 continue;
             }
             if (h.core.activeCount() == 0 and h.filling == null) {
-                if (h.cancels.items.len == 0 and (h.firstReady() == null or h.admitted.items.len >= h.info_.lanes))
+                if (h.cancels.items.len == 0 and (!h.anyReady() or h.admitted.items.len >= h.info_.lanes))
                     h.wake.waitTimeout(h.io, &h.mutex, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch {};
                 h.unlock();
                 continue;
@@ -982,5 +1006,6 @@ test { _ = @import("lane_host_test.zig"); }
 test { _ = @import("lane_host_end_test.zig"); }
 test { _ = @import("lane_host_hint_test.zig"); }
 test { _ = @import("lane_host_cut_test.zig"); }
+test { _ = @import("lane_host_short_test.zig"); }
 test { _ = @import("lane_host_gate_test.zig"); }
 test { _ = @import("lane_host_failed_test.zig"); }

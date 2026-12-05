@@ -147,6 +147,8 @@ pub const Info = struct {
     fill_cut_in: u32 = 0,
     /// Rounds the decoding streams run between a paused pass's slices (0 or 1: one).
     fill_rounds: u32 = 1,
+    /// A queued request with at most this many tokens to read past its kept state is admitted first (0: arrival order).
+    admit_short: u32 = 0,
     /// While streams decode, an off-thread tower (Encode.hold/slice/release) runs this long between rounds (0: free).
     tower_slice_ns: u64 = 0,
     /// A line the server prints once at startup (the engine's memory plan); empty: none.
