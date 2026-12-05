@@ -531,4 +531,5 @@ test {
     _ = @import("prompt_cache_test.zig");
     _ = @import("prompt_cache_tag_test.zig");
     _ = @import("prompt_cache_image_test.zig");
+    _ = @import("prompt_cache_sibling_test.zig");
 }
