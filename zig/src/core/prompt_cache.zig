@@ -492,16 +492,30 @@ pub const Store = struct {
         return false;
     }
 
-    /// The entry to free first, never `skip` (a pass's resume): one a later prompt extends (never a shared cut), oldest first; else the oldest.
+    /// Whether `e` is superseded: extended by this prompt or a later state, all on one path (a branch point stays).
+    fn movedOn(s: *const Store, e: *const Entry, prompt: []const u32, salt: *const Salt) bool {
+        var longest: ?[]const u32 = null;
+        var n: usize = 0;
+        const now = std.mem.eql(u8, &e.salt, salt) and prompt.len > e.born and extends(prompt, e.tokens);
+        if (now) longest = prompt;
+        for (s.entries.items) |o| if (o != e and std.mem.eql(u8, &o.salt, &e.salt) and o.born > e.born and extends(o.tokens, e.tokens)) {
+            n += 1;
+            if (longest == null or o.tokens.len > longest.?.len) longest = o.tokens;
+        };
+        const path = longest orelse return false;
+        if (now and !onPath(prompt, path, e.tokens.len)) return false;
+        for (s.entries.items) |o| if (o != e and std.mem.eql(u8, &o.salt, &e.salt) and o.born > e.born and extends(o.tokens, e.tokens)) {
+            if (!onPath(o.tokens, path, e.tokens.len)) return false;
+        };
+        return now or n > 0;
+    }
+
+    /// The entry to free first, never `skip` (a pass's resume): a superseded one (movedOn; never a shared cut), oldest first; else the oldest.
     fn victimBut(s: *const Store, skip: ?*Entry, prompt: []const u32, salt: *const Salt) ?usize {
         var best: ?usize = null;
         for (s.entries.items, 0..) |e, i| {
             if (e.shared or e == skip) continue; // a shared cut is evicted only as the least recently used
-            const now = std.mem.eql(u8, &e.salt, salt) and prompt.len > e.born and prompt.len > e.tokens.len and std.mem.eql(u32, prompt[0..e.tokens.len], e.tokens); // this prompt extends it
-            const moved_on = now or for (s.entries.items) |o| {
-                if (o != e and std.mem.eql(u8, &o.salt, &e.salt) and o.born > e.born and o.tokens.len > e.tokens.len and std.mem.eql(u32, o.tokens[0..e.tokens.len], e.tokens)) break true;
-            } else false;
-            if (moved_on and (best == null or e.used < s.entries.items[best.?].used)) best = i;
+            if (s.movedOn(e, prompt, salt) and (best == null or e.used < s.entries.items[best.?].used)) best = i;
         }
         if (best) |i| return i;
         var oldest: ?usize = null;
@@ -516,6 +530,17 @@ pub const Store = struct {
 fn note(comptime fmt: []const u8, args: anytype) void {
     if (@import("builtin").is_test) return;
     std.log.warn("prompt cache: " ++ fmt, args);
+}
+
+/// Whether `longer` holds `prefix` and goes past it.
+fn extends(longer: []const u32, prefix: []const u32) bool {
+    return longer.len > prefix.len and std.mem.eql(u32, longer[0..prefix.len], prefix);
+}
+
+/// Whether `x` agrees with `path` from `from` on (one is a prefix of the other there).
+fn onPath(x: []const u32, path: []const u32, from: usize) bool {
+    const m = @min(x.len, path.len);
+    return std.mem.eql(u32, x[from..m], path[from..m]);
 }
 
 /// The chunk start at or before `at` (0 when none).
