@@ -52,6 +52,8 @@ pub const Fake = struct {
     // with error.KeptStateLost (a cut-in whose state went at its placement; a family refuses it before any frame)
     slice_chunks: usize = 0, // prefill_slice reads this many chunks a call short of a whole pass (0: all)
     fail_round: std.atomic.Value(bool) = .init(false), // set (any thread): the next round fails with error.RoundFailed
+    round_hook: ?*const fn (ctx: *anyopaque) void = null, // called as a round verifies or queues a token (a slow decode)
+    round_hook_ctx: ?*anyopaque = null,
 
     pub fn deinit(x: *Fake) void {
         var it = x.lanes.valueIterator();
@@ -182,6 +184,7 @@ pub const Fake = struct {
 
     fn queue(ptr: *anyopaque, s: *Stream, feed: be.Feed, position: u64) anyerror!u64 {
         const x = self(ptr);
+        if (x.round_hook) |hook| hook(x.round_hook_ctx.?);
         const l = x.lane(s);
         try l.history.append(x.gpa, x.value(feed));
         return x.draw(l, s, position);
@@ -194,6 +197,7 @@ pub const Fake = struct {
     fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
         const x = self(ptr);
         if (x.fail_round.swap(false, .acq_rel)) return error.RoundFailed;
+        if (x.round_hook) |hook| hook(x.round_hook_ctx.?);
         x.rounds += 1;
         x.max_verify_streams = @max(x.max_verify_streams, windows.len);
         var total_rows: usize = 0;

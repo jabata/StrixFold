@@ -66,6 +66,7 @@ pub const LaneHost = struct {
     const long_pass_ns: i96 = std.time.ns_per_s;
     const finish_ns: i96 = 5 * std.time.ns_per_s;
     const finish_left: i64 = 256;
+    const pace_tokens: i64 = 8; // a stream's tokens out before its pace decides whether it may end within the hold
     const window_ns: i96 = 2 * std.time.ns_per_s;
 
     const Job = struct {
@@ -657,10 +658,21 @@ pub const LaneHost = struct {
         return true;
     }
 
-    /// Whether an admitted stream decodes within finish_left tokens of its max_tokens (the lock held).
+    /// Whether an admitted stream decodes within finish_left tokens of its max_tokens and may end within finish_ns.
     fn nearEnd(h: *LaneHost) bool {
-        for (h.admitted.items) |job| if (job.started and !job.stream.finished and job.stream.budgetLeft() <= finish_left) return true;
+        const now = std.Io.Clock.awake.now(h.io).toNanoseconds();
+        for (h.admitted.items) |job| if (job.started and !job.stream.finished and endsSoon(job, now)) return true;
         return false;
+    }
+
+    /// Within finish_left tokens of its max_tokens, unless its pace so far (pace_tokens out) needs more than finish_ns.
+    fn endsSoon(job: *const Job, now: i96) bool {
+        const left = job.stream.budgetLeft();
+        if (left > finish_left) return false;
+        const first = job.prefilled orelse return true;
+        const out: i64 = @intCast(job.stream.emitted().len);
+        if (out < pace_tokens or now <= first) return true;
+        return @as(i96, left) * (now - first) <= finish_ns * @as(i96, out - 1);
     }
 
     fn prefilled(h: *LaneHost, job: *Job, began: i96) void {
@@ -1010,5 +1022,6 @@ test { _ = @import("lane_host_end_test.zig"); }
 test { _ = @import("lane_host_hint_test.zig"); }
 test { _ = @import("lane_host_cut_test.zig"); }
 test { _ = @import("lane_host_short_test.zig"); }
+test { _ = @import("lane_host_pace_test.zig"); }
 test { _ = @import("lane_host_gate_test.zig"); }
 test { _ = @import("lane_host_failed_test.zig"); }
