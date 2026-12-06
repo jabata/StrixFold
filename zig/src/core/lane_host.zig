@@ -74,6 +74,7 @@ pub const LaneHost = struct {
         request: *const Request,
         sink: Sink,
         arrival: u64 = 0,
+        queued_ns: i96 = 0, // when it was submitted (awake clock): admit_short's bound
         stream: lanes.Stream = undefined,
         proposer: lanes.SuffixLookup = undefined,
         delivered: usize = 0,
@@ -201,6 +202,7 @@ pub const LaneHost = struct {
         // foreground before background, each in arrival order (the Python job queue's priority)
         h.arrivals += 1;
         job.arrival = h.arrivals;
+        job.queued_ns = std.Io.Clock.awake.now(h.io).toNanoseconds();
         var at = h.queued.items.len;
         if (!request.background) {
             while (at > 0 and h.queued.items[at - 1].request.background) at -= 1;
@@ -268,7 +270,7 @@ pub const LaneHost = struct {
         h.wake.signal(h.io);
     }
 
-    /// The job to admit (the lock held): the first ready, or with admit_short its class's first with that few to read.
+    /// The job to admit (the lock held): the first ready, or with admit_short (until it waited too long) a short one.
     fn firstReady(h: *LaneHost) ?usize {
         const first = for (h.queued.items, 0..) |job, i| {
             if (h.ready(job)) break i;
@@ -276,6 +278,7 @@ pub const LaneHost = struct {
         const most = h.info_.admit_short;
         if (most == 0) return first;
         const head = h.queued.items[first];
+        if (std.Io.Clock.awake.now(h.io).toNanoseconds() - head.queued_ns >= h.info_.admit_short_wait_ns) return first;
         for (h.queued.items[first..], first..) |job, i| {
             if (job.request.background != head.request.background) break;
             if (h.ready(job) and h.toRead(job) <= most) return i;

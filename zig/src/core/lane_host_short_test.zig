@@ -80,6 +80,8 @@ const Snaps = struct {
 };
 
 /// The prompt lengths of the two passes after the blocker's, which submits `first` then `second` (`kept`: doc at 8).
+var wait_ns: u64 = std.time.ns_per_hour; // admit_short_wait_ns of the next order() call
+
 fn order(admit_short: u32, kept: bool, first: *const Request, second: *const Request) ![2]usize {
     const gpa = std.testing.allocator;
     var cfg = try lanes.Config.init(gpa, .{ .exact_width = 8, .gpu_tokens = true, .hidden_rows = true }, 8, 7);
@@ -92,7 +94,7 @@ fn order(admit_short: u32, kept: bool, first: *const Request, second: *const Req
     var seen: Seen = .{ .sends = .{ first, second } };
     var store = pc.Store.init(gpa, .{ .ptr = &target, .vtable = &.{ .bytes = Snaps.bytes, .save = Snaps.save, .restore = Snaps.restore, .drop = Snaps.drop } }, .{ .min_gap = 4, .min_prompt = 0 }, 1 << 20);
     defer store.deinit();
-    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 3, .admit_short = admit_short });
+    var host = LaneHost.init(gpa, std.testing.io, &core, .{ .lanes = 3, .admit_short = admit_short, .admit_short_wait_ns = wait_ns });
     if (kept) host.cache = &store;
     try host.start();
     defer host.stop();
@@ -132,4 +134,10 @@ test "with admit_short, tokens to read count past the kept state: a longer promp
     const more_r: Request = .{ .prompt = &doc_more, .max_tokens = 2 };
     try std.testing.expectEqual([2]usize{ fresh.len, doc_more.len }, try order(0, true, &fresh_r, &more_r));
     try std.testing.expectEqual([2]usize{ doc_more.len, fresh.len }, try order(6, true, &fresh_r, &more_r));
+}
+
+test "with admit_short, the first request is admitted first once it waited admit_short_wait_ns" {
+    wait_ns = 1;
+    defer wait_ns = std.time.ns_per_hour;
+    try std.testing.expectEqual([2]usize{ long.len, short.len }, try order(8, false, &long_r, &short_r));
 }
