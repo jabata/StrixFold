@@ -463,7 +463,8 @@ pub const Drafter = struct {
         const N = tokens.len;
         const full = dr.n;
         defer dr.n = full;
-        if (N >= 2 and steps > 0 and steps < full) dr.n = steps; // a batched pass computes only the block rows its steps read
+        // a batched pass computes only the block rows its steps read; a probed (parity) pass keeps the full block
+        if (probe == null and N >= 2 and steps > 0 and steps < full) dr.n = steps;
         const n = dr.n;
         const R = N * n;
         if (N == 0 or N > max_streams or R > max_rows or q0.len != N or slots.len != N) return notPorted(@src());
