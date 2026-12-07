@@ -31,6 +31,10 @@ pub const Core = struct {
     /// diagnostics: completions seen
     sends: u64 = 0,
     recvs: u64 = 0,
+    /// keep-warm: between gathers, while the proxy spins, one zero-length write every this many ns (0: off)
+    keep_warm_ns: u64 = 0,
+    keep_last: u64 = 0,
+    keep_out: u32 = 0,
 
     pub fn run(k: *Core) u32 {
         var q: u64 = 1;
@@ -48,6 +52,10 @@ pub const Core = struct {
                 if (@atomicLoad(u32, &k.shared.abort, .acquire) != 0) {
                     tcp_proxy.deviceGaveUp(k.shared, k.rank, q, k.nslot, "waiting for its GPU to stage gather");
                     return k.fail(2);
+                }
+                if (k.keep_warm_ns > 0) {
+                    const code = k.keepWarm(idle_since, &wc);
+                    if (code != 0) return k.fail(code);
                 }
                 tcp_proxy.idleWait(&idle_since);
                 continue;
@@ -87,6 +95,27 @@ pub const Core = struct {
         return 0;
     }
 
+    /// Reaps finished keep-warm writes and posts the next one when keepWarmDue says so; 0, or a failure code.
+    fn keepWarm(k: *Core, idle_since: u64, wc: *[1]vabi.Wc) u32 {
+        if (k.keep_out > 0) {
+            const n = k.nic.poll(k.nic.cq_send, wc);
+            if (n < 0) return 5;
+            for (wc[0..@intCast(n)]) |w| {
+                if (w.status != vabi.wc_success) {
+                    std.log.warn("collectives: rank {d} proxy: a keep-warm write failed: {s}", .{ k.rank, k.nic.statusText(w.status) });
+                    return nic.statusCode(w.status);
+                }
+                k.keep_out -|= 1;
+            }
+        }
+        const now = wire.monotonicNs();
+        if (!keepWarmDue(now, idle_since, k.keep_last, k.keep_out, k.keep_warm_ns)) return 0;
+        k.nic.postKeepWarm(k.peer_rx, k.peer_rkey) catch return 5;
+        k.keep_last = now;
+        k.keep_out += 1;
+        return 0;
+    }
+
     /// Both completions of gather q: the local send (TX[s] may be re-staged) and the peer's write (RX[s] is complete).
     fn completions(k: *Core, q: u64, site: u32, bytes: u64, len: usize, t0: u64, wc: *[1]vabi.Wc) u32 {
         var have_send = false;
@@ -103,6 +132,7 @@ pub const Core = struct {
                         return k.fail(nic.statusCode(w.status));
                     }
                     k.sends += 1;
+                    if (w.wr_id == nic.keep_id) k.keep_out -|= 1;
                     if (w.wr_id == q) have_send = true;
                 }
                 if (n > 0) last = wire.monotonicNs();
@@ -175,4 +205,23 @@ fn peerGone(fd: c.fd_t) bool {
         .AGAIN, .INTR => false,
         else => true,
     };
+}
+
+/// Due: the proxy still spins (idle <= idle_spin_ns), fewer than two in flight, `interval` since the last one.
+pub fn keepWarmDue(now: u64, idle_since: u64, last: u64, out: u32, interval: u64) bool {
+    if (interval == 0 or out >= 2) return false;
+    if (idle_since != 0 and now -| idle_since > tcp_proxy.idle_spin_ns) return false;
+    return now -| last >= interval;
+}
+
+test "keepWarmDue: off at 0, at most two in flight, only while spinning, once an interval" {
+    const us = std.time.ns_per_us;
+    try std.testing.expect(!keepWarmDue(100 * us, 0, 0, 0, 0));
+    try std.testing.expect(keepWarmDue(100 * us, 0, 0, 0, 10 * us));
+    try std.testing.expect(!keepWarmDue(100 * us, 0, 95 * us, 0, 10 * us));
+    try std.testing.expect(keepWarmDue(105 * us, 0, 95 * us, 1, 10 * us));
+    try std.testing.expect(!keepWarmDue(105 * us, 0, 95 * us, 2, 10 * us));
+    const t = 10 * std.time.ns_per_s;
+    try std.testing.expect(keepWarmDue(t, t - tcp_proxy.idle_spin_ns, 0, 0, 10 * us));
+    try std.testing.expect(!keepWarmDue(t, t - tcp_proxy.idle_spin_ns - 1, 0, 0, 10 * us));
 }

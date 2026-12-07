@@ -12,6 +12,8 @@ pub const Error = error{ VerbsFailed, PostFailed, BadMtu, BadInfo, BadSetting, N
 const recv_depth = 256; // receive requests kept posted: a write with immediate consumes one, one is re-posted per completion
 const send_depth = 64; // one write in flight per gather; room for the flushes of a close
 const cq_depth = 512;
+/// The wr_id of a keep-warm write (gathers count from 1, so it never names a gather)
+pub const keep_id: u64 = std.math.maxInt(u64);
 const recv_sge_bytes = 64; // mlx5: a small SGE keeps a posted receive to one ring slot
 pub const wc_recv_rdma_with_imm = 129; // IBV_WC_RECV_RDMA_WITH_IMM
 const wc_wr_flush_err = 5; // IBV_WC_WR_FLUSH_ERR: this rank's QP left RTS (abort, close)
@@ -206,6 +208,14 @@ pub const Nic = struct {
     pub fn postWrite(n: *Nic, local: []const u8, remote: u64, rkey: u32, q: u64) Error!void {
         var sge: vabi.Sge = .{ .addr = @intFromPtr(local.ptr), .length = @intCast(local.len), .lkey = n.mr_tx.lkey };
         var wr: vabi.SendWr = .{ .wr_id = q, .sg_list = @ptrCast(&sge), .num_sge = 1, .opcode = vabi.wr_rdma_write_imm, .send_flags = vabi.send_signaled, .imm_data = immediate(q), .remote_addr = remote, .rkey = rkey };
+        var bad: ?*vabi.SendWr = null;
+        if (n.ctx.ops.post_send(n.qp, &wr, &bad) != 0) return error.PostFailed;
+    }
+
+    /// A signaled zero-length write (wr_id keep_id): no bytes move, the peer consumes no receive, both links wake.
+    pub fn postKeepWarm(n: *Nic, remote: u64, rkey: u32) Error!void {
+        var sge: vabi.Sge = .{ .addr = 0, .length = 0, .lkey = n.mr_tx.lkey };
+        var wr: vabi.SendWr = .{ .wr_id = keep_id, .sg_list = @ptrCast(&sge), .num_sge = 0, .opcode = vabi.wr_rdma_write, .send_flags = vabi.send_signaled, .remote_addr = remote, .rkey = rkey };
         var bad: ?*vabi.SendWr = null;
         if (n.ctx.ops.post_send(n.qp, &wr, &bad) != 0) return error.PostFailed;
     }
