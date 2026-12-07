@@ -35,6 +35,10 @@ pub const Core = struct {
     keep_warm_ns: u64 = 0,
     keep_last: u64 = 0,
     keep_out: u32 = 0,
+    /// the last gather whose own send completed
+    sent: u64 = 0,
+    /// mark a gather done on the peer's write once the previous gather's send completed (its own send is reaped later)
+    early: bool = false,
 
     pub fn run(k: *Core) u32 {
         var q: u64 = 1;
@@ -95,17 +99,22 @@ pub const Core = struct {
         return 0;
     }
 
-    /// Reaps finished keep-warm writes and posts the next one when keepWarmDue says so; 0, or a failure code.
+    /// Reaps finished sends (keep-warm writes, an early-done gather's own send), posts the next keep-warm; 0 or a code.
     fn keepWarm(k: *Core, idle_since: u64, wc: *[1]vabi.Wc) u32 {
         if (k.keep_out > 0) {
             const n = k.nic.poll(k.nic.cq_send, wc);
             if (n < 0) return 5;
             for (wc[0..@intCast(n)]) |w| {
                 if (w.status != vabi.wc_success) {
-                    std.log.warn("collectives: rank {d} proxy: a keep-warm write failed: {s}", .{ k.rank, k.nic.statusText(w.status) });
+                    std.log.warn("collectives: rank {d} proxy: a send failed between gathers (wr {d}): {s}", .{ k.rank, w.wr_id, k.nic.statusText(w.status) });
                     return nic.statusCode(w.status);
                 }
-                k.keep_out -|= 1;
+                if (w.wr_id == nic.keep_id) {
+                    k.keep_out -|= 1;
+                } else { // a gather's own send, left to reap by early done
+                    k.sends += 1;
+                    k.sent = @max(k.sent, w.wr_id);
+                }
             }
         }
         const now = wire.monotonicNs();
@@ -116,9 +125,16 @@ pub const Core = struct {
         return 0;
     }
 
+    /// The last gather whose own send must have completed before gather q is done.
+    pub fn sendNeeded(q: u64, early: bool) u64 {
+        return if (early) q - 1 else q;
+    }
+
     /// Both completions of gather q: the local send (TX[s] may be re-staged) and the peer's write (RX[s] is complete).
     fn completions(k: *Core, q: u64, site: u32, bytes: u64, len: usize, t0: u64, wc: *[1]vabi.Wc) u32 {
-        var have_send = false;
+        // stage(q + 1) runs after collect(q) on one stream, so with nslot >= 2 done(q) may wait for send(q - 1) alone
+        const need = sendNeeded(q, k.early);
+        var have_send = k.sent >= need;
         var have_recv = false;
         var last = t0;
         var spins: u32 = 0;
@@ -133,7 +149,8 @@ pub const Core = struct {
                     }
                     k.sends += 1;
                     if (w.wr_id == nic.keep_id) k.keep_out -|= 1;
-                    if (w.wr_id == q) have_send = true;
+                    if (w.wr_id <= q) k.sent = @max(k.sent, w.wr_id);
+                    if (k.sent >= need) have_send = true;
                 }
                 if (n > 0) last = wire.monotonicNs();
             }

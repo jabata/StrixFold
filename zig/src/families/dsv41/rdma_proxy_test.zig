@@ -21,6 +21,12 @@ test "trailer placement and the slot capacity" {
     try testing.expect(nic.wireLen(nic.capacity(4_456_448)) == 4_456_448);
 }
 
+test "early done waits for the previous gather's send, the default for this gather's own" {
+    try testing.expectEqual(@as(u64, 7), Core.sendNeeded(7, false));
+    try testing.expectEqual(@as(u64, 6), Core.sendNeeded(7, true));
+    try testing.expectEqual(@as(u64, 0), Core.sendNeeded(1, true));
+}
+
 test "the GID index defaults to 3 and refuses malformed settings" {
     try testing.expectEqual(@as(u8, 3), try nic.parseGidIndex(null));
     try testing.expectEqual(@as(u8, 5), try nic.parseGidIndex("5"));
@@ -251,6 +257,24 @@ test "rdma loopback: RX reuse with NSLOT=2, a slow collector on one rank and a f
         try testing.expectEqual(@as(u32, 0), r.code);
         try testing.expectEqual(@as(u64, 400), r.exchanged.load(.acquire));
     }
+}
+
+test "rdma loopback: early done (send of the previous gather only), keep-warm on or off, keeps every TX slot intact" {
+    for ([_]u32{ 2, 4 }) |nslot| for ([_]u64{ 0, 10 * std.time.ns_per_us }) |keep| {
+        var p = (try testPair(nslot, 32768, 2 * std.time.ns_per_s)) orelse return error.SkipZigTest;
+        defer p.close();
+        for (p.rk) |r| r.core.early = true;
+        for (p.rk) |r| r.core.keep_warm_ns = keep;
+        var g = p.gpus(2000);
+        g[1].collect_delay_ns = 50 * std.time.ns_per_us;
+        try runBoth(&p, &g);
+        try testing.expectEqual(@as(usize, 0), g[0].bad + g[1].bad);
+        for (p.rk) |r| {
+            try testing.expectEqual(@as(u32, 0), r.code);
+            try testing.expectEqual(@as(u64, 2000), r.exchanged.load(.acquire));
+            try testing.expect(r.core.sent >= 1999);
+        }
+    };
 }
 
 test "rdma loopback: a slot is not reused before it was consumed: a stalled collect stops the stage, not the data" {

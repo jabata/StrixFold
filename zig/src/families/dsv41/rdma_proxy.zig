@@ -41,6 +41,7 @@ pub const RdmaProxy = struct {
     proxy_cpu: i32,
     /// TF_RDMA_KEEP_WARM_US in ns: the proxy's zero-length writes between gathers (0: off); rank-local, moves no data
     keep_warm_ns: u64,
+    early_done: bool,
     thread: ?std.Thread = null,
     stop: std.atomic.Value(u32) = .init(0),
     /// the proxy's failure (coll.Error as a code), 0 while healthy
@@ -106,6 +107,7 @@ pub const RdmaProxy = struct {
             .rank = t.rank,
             .warn_ns = t.host.gpu_warn_ns,
             .keep_warm_ns = t.keep_warm_ns,
+            .early = t.early_done,
         };
         const code = core.run();
         if (code != 0) t.poison(code);
@@ -205,6 +207,11 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
     const proxy_cpu: i32 = @intCast(try tcp_proxy.envU("TF_COLL_PROXY_CPU", 6));
     const keep_warm_us = try tcp_proxy.envU("TF_RDMA_KEEP_WARM_US", 10); // 0 turns it off
     const stripe_kib = try tcp_proxy.envU("TF_COLL_PROXY_STRIPE_KIB", 0);
+    const early_done = try tcp_proxy.envU("TF_RDMA_EARLY_DONE", 1);
+    if (early_done > 1) {
+        std.log.err("collectives: TF_RDMA_EARLY_DONE={d}: 0 or 1", .{early_done});
+        return error.BadSetting;
+    }
     if (stripe_kib != 0) {
         std.log.err("collectives: TF_COLL_PROXY_STRIPE_KIB={d}: kind=rdma moves every slot gather over one QP (a second thread breaks the one-sequence rule)", .{stripe_kib});
         return error.BadSetting;
@@ -255,6 +262,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
         .collect = collect,
         .proxy_cpu = proxy_cpu,
         .keep_warm_ns = keep_warm_us * std.time.ns_per_us,
+        .early_done = early_done == 1,
     };
     t.nic = try Nic.open(&t.verbs, dev_name, gid_index, slab.bytes[tx_off..][0 .. nslot * slot_bytes], slab.bytes[rx_off..][0 .. nslot * slot_bytes]);
     errdefer t.nic.close();
@@ -262,8 +270,8 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const gpu.Context, kit: *c
     try t.nic.connect(t.peer);
     try nic.startBarrier(fan);
     t.thread = try std.Thread.spawn(.{}, RdmaProxy.proxyLoop, .{t});
-    std.log.info("collectives: rdma_proxy on {s} gid={d} (mtu {d}, qp {d} -> peer qp {d}, rkey {x}) with {d} slots of {d} KiB (coherent slab {d} MiB, {d}-byte trailer), proxy thread on CPU {d}, progress deadline {d} ms, keep-warm {d} us; larger gathers through tcp_host", .{
-        dev_name, gid_index, t.nic.active_mtu, t.nic.qp.qp_num, t.peer.qpn, t.peer.rkey, nslot, slot_bytes >> 10, slab.bytes.len >> 20, nic.trailer_bytes, proxy_cpu, t.progress_ns / std.time.ns_per_ms, keep_warm_us,
+    std.log.info("collectives: rdma_proxy on {s} gid={d} (mtu {d}, qp {d} -> peer qp {d}, rkey {x}) with {d} slots of {d} KiB (coherent slab {d} MiB, {d}-byte trailer), proxy thread on CPU {d}, progress deadline {d} ms, keep-warm {d} us, early done {d}; larger gathers through tcp_host", .{
+        dev_name, gid_index, t.nic.active_mtu, t.nic.qp.qp_num, t.peer.qpn, t.peer.rkey, nslot, slot_bytes >> 10, slab.bytes.len >> 20, nic.trailer_bytes, proxy_cpu, t.progress_ns / std.time.ns_per_ms, keep_warm_us, early_done,
     });
     return t.coll_();
 }
