@@ -102,19 +102,12 @@ pub const Core = struct {
     /// Reaps finished sends (keep-warm writes, an early-done gather's own send), posts the next keep-warm; 0 or a code.
     fn keepWarm(k: *Core, idle_since: u64, wc: *[1]vabi.Wc) u32 {
         if (k.keep_out > 0) {
-            const n = k.nic.poll(k.nic.cq_send, wc);
-            if (n < 0) return 5;
-            for (wc[0..@intCast(n)]) |w| {
-                if (w.status != vabi.wc_success) {
-                    std.log.warn("collectives: rank {d} proxy: a send failed between gathers (wr {d}): {s}", .{ k.rank, w.wr_id, k.nic.statusText(w.status) });
-                    return nic.statusCode(w.status);
-                }
-                if (w.wr_id == nic.keep_id) {
-                    k.keep_out -|= 1;
-                } else { // a gather's own send, left to reap by early done
-                    k.sends += 1;
-                    k.sent = @max(k.sent, w.wr_id);
-                }
+            const n = k.reapSends(std.math.maxInt(u64) - 1, wc);
+            if (n == reap_poll_failed) return 5;
+            if (n == reap_send_failed) {
+                if (k.stop.load(.acquire) != 0) return 0; // a flush while this rank closes
+                std.log.warn("collectives: rank {d} proxy: a send failed between gathers (wr {d}): {s}", .{ k.rank, wc[0].wr_id, k.nic.statusText(wc[0].status) });
+                return nic.statusCode(wc[0].status);
             }
         }
         const now = wire.monotonicNs();
@@ -123,6 +116,25 @@ pub const Core = struct {
         k.keep_last = now;
         k.keep_out += 1;
         return 0;
+    }
+
+    const reap_poll_failed: c_int = -1;
+    const reap_send_failed: c_int = -2; // wc[0] holds the failed completion
+
+    /// Polls the send queue once: keep-warm writes leave keep_out, gather sends up to q raise sent; count or code.
+    fn reapSends(k: *Core, q: u64, wc: *[1]vabi.Wc) c_int {
+        const n = k.nic.poll(k.nic.cq_send, wc);
+        if (n < 0) return reap_poll_failed;
+        for (wc[0..@intCast(n)]) |w| {
+            if (w.status != vabi.wc_success) return reap_send_failed;
+            if (w.wr_id == nic.keep_id) {
+                k.keep_out -|= 1;
+            } else {
+                k.sends += 1;
+                if (w.wr_id <= q) k.sent = @max(k.sent, w.wr_id);
+            }
+        }
+        return n;
     }
 
     /// The last gather whose own send must have completed before gather q is done.
@@ -139,20 +151,16 @@ pub const Core = struct {
         var last = t0;
         var spins: u32 = 0;
         while (!(have_send and have_recv)) {
-            if (!have_send) {
-                const n = k.nic.poll(k.nic.cq_send, wc);
-                if (n < 0) return k.fail(5);
-                for (wc[0..@intCast(n)]) |w| {
-                    if (w.status != vabi.wc_success) {
-                        k.logExchange(q, site, bytes, t0, k.nic.statusText(w.status));
-                        return k.fail(nic.statusCode(w.status));
-                    }
-                    k.sends += 1;
-                    if (w.wr_id == nic.keep_id) k.keep_out -|= 1;
-                    if (w.wr_id <= q) k.sent = @max(k.sent, w.wr_id);
-                    if (k.sent >= need) have_send = true;
+            // early done may start with have_send: poll sends every 256 spins, so a dead peer surfaces from the NIC
+            if (!have_send or spins % 256 == 255) {
+                const n = k.reapSends(q, wc);
+                if (n == reap_poll_failed) return k.fail(5);
+                if (n == reap_send_failed) {
+                    k.logExchange(q, site, bytes, t0, k.nic.statusText(wc[0].status));
+                    return k.fail(nic.statusCode(wc[0].status));
                 }
-                if (n > 0) last = wire.monotonicNs();
+                if (!have_send and n > 0) last = wire.monotonicNs();
+                if (k.sent >= need) have_send = true;
             }
             if (!have_recv) {
                 const n = k.nic.poll(k.nic.cq_recv, wc);

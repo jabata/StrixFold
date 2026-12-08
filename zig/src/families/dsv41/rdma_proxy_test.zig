@@ -327,9 +327,14 @@ test "rdma loopback: a peer that stops staging fails the proxy at the progress d
     try testing.expectEqual(@as(u32, 1), @atomicLoad(u32, &p.rk[0].shared.abort, .acquire));
 }
 
-test "rdma loopback: a dead peer (its QP gone) fails the write with RETRY_EXC: PeerLost from the NIC" {
+test "rdma loopback: a dead peer (its QP gone) fails the write with RETRY_EXC: PeerLost from the NIC, early done or not" {
+    for ([_]bool{ false, true }) |early| try deadPeer(early);
+}
+
+fn deadPeer(early: bool) !void {
     var p = (try testPair(4, 32768, 8 * std.time.ns_per_s)) orelse return error.SkipZigTest;
     defer p.close();
+    for (p.rk) |r| r.core.early = early;
     p.rk[1].kill();
     p.rk[0].shared.slot[1].bytes = 20480;
     p.rk[0].shared.slot[1].site = (@as(u32, @intFromEnum(coll.Phase.round_attn)) << 16) | 3;
@@ -337,7 +342,7 @@ test "rdma loopback: a dead peer (its QP gone) fails the write with RETRY_EXC: P
     const t0 = wire.monotonicNs();
     const code = p.rk[0].core.run();
     const waited = wire.monotonicNs() - t0;
-    std.debug.print("rdma loopback: dead peer surfaced after {d} ms (qp timeout {d})\n", .{ waited / std.time.ns_per_ms, try nic.qpTimeout() });
+    std.debug.print("rdma loopback: dead peer (early {}) surfaced after {d} ms (qp timeout {d})\n", .{ early, waited / std.time.ns_per_ms, try nic.qpTimeout() });
     try testing.expectEqual(@as(u32, 1), code);
     try testing.expect(waited < 6 * std.time.ns_per_s);
 }
