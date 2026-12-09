@@ -10,7 +10,7 @@ pub const Verbs = verbs.Verbs;
 pub const Error = error{ VerbsFailed, PostFailed, BadMtu, BadInfo, BadSetting, NoRdmaDevice, NoControlLink } || verbs.Error;
 
 const recv_depth = 256; // receive requests kept posted: a write with immediate consumes one, one is re-posted per completion
-const send_depth = 64; // one write in flight per gather; room for the flushes of a close
+pub const send_depth = 64; // one write in flight per gather; room for the flushes of a close
 const cq_depth = 512;
 /// The wr_id of a keep-warm write (gathers count from 1, so it never names a gather)
 pub const keep_id: u64 = std.math.maxInt(u64);

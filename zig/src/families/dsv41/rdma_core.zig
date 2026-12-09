@@ -169,9 +169,10 @@ pub const Core = struct {
                 if (n < 0) return k.fail(5);
                 for (wc[0..@intCast(n)]) |w| {
                     if (w.status != vabi.wc_success) {
+                        const st = w.status;
                         // a flushed receive means this QP left RTS: a failed send, if any, names the cause
-                        if (w.status == nic.wc_wr_flush_err and k.sendFailure(q, wc)) return k.failWc(q, site, bytes, t0, wc[0].status, true);
-                        return k.failWc(q, site, bytes, t0, w.status, false);
+                        if (st == nic.wc_wr_flush_err and k.sendFailure(q, wc)) return k.failWc(q, site, bytes, t0, wc[0].status, true);
+                        return k.failWc(q, site, bytes, t0, st, false);
                     }
                     k.recvs += 1;
                     k.nic.postRecv() catch {
@@ -218,13 +219,21 @@ pub const Core = struct {
         return k.fail(nic.statusCode(status));
     }
 
-    /// Drains the send queue (at most its depth); true with the failed completion in wc[0] if a send failed.
+    /// Drains the send queue; true with the failed completion in wc[0] if a send failed. A send still owed gets 1 ms.
     fn sendFailure(k: *Core, q: u64, wc: *[1]vabi.Wc) bool {
+        const t0 = wire.monotonicNs();
         var i: u32 = 0;
-        while (i < 64) : (i += 1) {
+        while (i < nic.send_depth) {
             const n = k.reapSends(q, wc);
             if (n == reap_send_failed) return true;
-            if (n <= 0) return false;
+            if (n < 0) return false;
+            if (n > 0) {
+                i += 1;
+                continue;
+            }
+            const owed = k.sent < q or k.keep_out > 0;
+            if (!owed or wire.monotonicNs() -| t0 > std.time.ns_per_ms) return false;
+            std.atomic.spinLoopHint();
         }
         return false;
     }
