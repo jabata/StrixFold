@@ -215,7 +215,10 @@ pub const Core = struct {
     fn failWc(k: *Core, q: u64, site: u32, bytes: u64, t0: u64, status: c_int, on_send: bool) u32 {
         k.fail_status = status;
         k.fail_on_send = on_send;
-        k.logExchange(q, site, bytes, t0, k.nic.statusText(status));
+        var buf: [128]u8 = undefined;
+        const queue = if (on_send) "send" else "receive";
+        const text = std.fmt.bufPrint(&buf, "{s} ({s} queue)", .{ k.nic.statusText(status), queue }) catch k.nic.statusText(status);
+        k.logExchange(q, site, bytes, t0, text);
         return k.fail(nic.statusCode(status));
     }
 
