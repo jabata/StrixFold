@@ -59,6 +59,9 @@ serve_load() {
       [[ $RDMA_GID =~ ^[0-9]+$ ]] && [ "$RDMA_GID" -le 255 ] || die "RDMA_GID must be a GID index 0..255, not $RDMA_GID";;
     *) die "TRANSPORT must be tcp or rdma, not $TRANSPORT";;
   esac
+  [[ ${RDMA_KEEP_WARM_US:-} =~ ^[0-9]{0,7}$ ]] && [ "${RDMA_KEEP_WARM_US:-0}" -le 1000000 ] \
+    || die "RDMA_KEEP_WARM_US must be empty or a whole number of us up to 1000000 (0: off), not $RDMA_KEEP_WARM_US"
+  [[ ${RDMA_EARLY_DONE:-} =~ ^[01]?$ ]] || die "RDMA_EARLY_DONE must be empty, 0 or 1, not $RDMA_EARLY_DONE"
   case $COLL_KIND in host|proxy|rdma) ;; *) die "COLL_KIND must be host or proxy (over tcp), not $COLL_KIND";; esac
   [ "$GRAPHS" = 0 ] || [ "$COLL_KIND" = proxy ] || [ "$COLL_KIND" = rdma ] || die "GRAPHS=1 needs COLL_KIND=proxy or TRANSPORT=rdma (tcp_host is not capturable)"
   [ "$GRAPHS" = 0 ] || [ "$COLL_KIND" = host ] || [ $((ROUND_ROWS * 64640 * 4)) -le $((COLL_SLOT_KIB * 1024)) ] ||
