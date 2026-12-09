@@ -39,6 +39,9 @@ pub const Core = struct {
     sent: u64 = 0,
     /// mark a gather done on the peer's write once the previous gather's send completed (its own send is reaped later)
     early: bool = false,
+    /// diagnostics: the completion status that failed the proxy (-1: none) and whether the send queue gave it
+    fail_status: c_int = -1,
+    fail_on_send: bool = false,
 
     pub fn run(k: *Core) u32 {
         var q: u64 = 1;
@@ -107,6 +110,8 @@ pub const Core = struct {
             if (n == reap_send_failed) {
                 if (k.stop.load(.acquire) != 0) return 0; // a flush while this rank closes
                 std.log.warn("collectives: rank {d} proxy: a send failed between gathers (wr {d}): {s}", .{ k.rank, wc[0].wr_id, k.nic.statusText(wc[0].status) });
+                k.fail_status = wc[0].status;
+                k.fail_on_send = true;
                 return nic.statusCode(wc[0].status);
             }
         }
@@ -155,10 +160,7 @@ pub const Core = struct {
             if (!have_send or spins % 256 == 255) {
                 const n = k.reapSends(q, wc);
                 if (n == reap_poll_failed) return k.fail(5);
-                if (n == reap_send_failed) {
-                    k.logExchange(q, site, bytes, t0, k.nic.statusText(wc[0].status));
-                    return k.fail(nic.statusCode(wc[0].status));
-                }
+                if (n == reap_send_failed) return k.failWc(q, site, bytes, t0, wc[0].status, true);
                 if (!have_send and n > 0) last = wire.monotonicNs();
                 if (k.sent >= need) have_send = true;
             }
@@ -167,8 +169,9 @@ pub const Core = struct {
                 if (n < 0) return k.fail(5);
                 for (wc[0..@intCast(n)]) |w| {
                     if (w.status != vabi.wc_success) {
-                        k.logExchange(q, site, bytes, t0, k.nic.statusText(w.status));
-                        return k.fail(nic.statusCode(w.status));
+                        // a flushed receive means this QP left RTS: a failed send, if any, names the cause
+                        if (w.status == nic.wc_wr_flush_err and k.sendFailure(q, wc)) return k.failWc(q, site, bytes, t0, wc[0].status, true);
+                        return k.failWc(q, site, bytes, t0, w.status, false);
                     }
                     k.recvs += 1;
                     k.nic.postRecv() catch {
@@ -206,6 +209,24 @@ pub const Core = struct {
             std.atomic.spinLoopHint();
         }
         return 0;
+    }
+
+    fn failWc(k: *Core, q: u64, site: u32, bytes: u64, t0: u64, status: c_int, on_send: bool) u32 {
+        k.fail_status = status;
+        k.fail_on_send = on_send;
+        k.logExchange(q, site, bytes, t0, k.nic.statusText(status));
+        return k.fail(nic.statusCode(status));
+    }
+
+    /// Drains the send queue (at most its depth); true with the failed completion in wc[0] if a send failed.
+    fn sendFailure(k: *Core, q: u64, wc: *[1]vabi.Wc) bool {
+        var i: u32 = 0;
+        while (i < 64) : (i += 1) {
+            const n = k.reapSends(q, wc);
+            if (n == reap_send_failed) return true;
+            if (n <= 0) return false;
+        }
+        return false;
     }
 
     fn fail(k: *Core, code: u32) u32 {

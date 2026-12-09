@@ -345,6 +345,9 @@ fn deadPeer(early: bool) !void {
     std.debug.print("rdma loopback: dead peer (early {}) surfaced after {d} ms (qp timeout {d})\n", .{ early, waited / std.time.ns_per_ms, try nic.qpTimeout() });
     try testing.expectEqual(@as(u32, 1), code);
     try testing.expect(waited < 6 * std.time.ns_per_s);
+    // the NIC's verdict on our own send, not a receive flushed after the QP left RTS
+    try testing.expectEqual(@as(c_int, nic.wc_retry_exc_err), p.rk[0].core.fail_status);
+    try testing.expect(p.rk[0].core.fail_on_send);
 }
 
 test "rdma loopback: a stalled peer whose control socket closes is PeerLost within milliseconds" {
