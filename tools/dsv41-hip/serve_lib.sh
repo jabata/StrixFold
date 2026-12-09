@@ -215,6 +215,8 @@ serve_env() {
     SERVE_ENV+=(TF_RDMA_GID_INDEX="$RDMA_GID")
     [ -n "$RDMA_DEV0" ] && SERVE_ENV+=(TF_RDMA_DEVICES="$RDMA_DEV0,$RDMA_DEV1")   # rank order: rank 0's, rank 1's
     [ -n "$RDMA_IFNAME" ] && SERVE_ENV+=(TF_RDMA_IFNAME="$RDMA_IFNAME")
+    [ -n "${RDMA_KEEP_WARM_US:-}" ] && SERVE_ENV+=(TF_RDMA_KEEP_WARM_US="$RDMA_KEEP_WARM_US")  # (empty: the engine's)
+    [ -n "${RDMA_EARLY_DONE:-}" ] && SERVE_ENV+=(TF_RDMA_EARLY_DONE="$RDMA_EARLY_DONE")
   fi
   [ -n "${COLL_GPU_WAIT_S:-}" ] && SERVE_ENV+=(TF_COLL_GPU_WAIT_S="$COLL_GPU_WAIT_S")  # (a conf without them: the engine's)
   [ -n "${MEMORY_RESERVE_GIB:-}" ] && SERVE_ENV+=(TENSORFOLD_MEMORY_RESERVE_GIB="$MEMORY_RESERVE_GIB")
