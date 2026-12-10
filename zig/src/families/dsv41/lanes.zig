@@ -1568,10 +1568,7 @@ pub const Lanes = struct {
         var rows: std.ArrayList([2]usize) = .empty;
         defer rows.deinit(gpa);
         const held = if (source) |sn| !sn.stale and clashes(live, sn.base, sn.base + sn.at) else false;
-        // no room even once every kept state that can give its room gave it: wait (the host tries again), staling none
-        try rows.appendSlice(gpa, live);
-        for (self.snaps.items) |sn| if (!sn.stale and clashes(live, sn.base, sn.base + sn.at)) try rows.append(gpa, .{ sn.base, sn.base + sn.at });
-        if (place(rows.items, size, self.m.pool_cap) == null) return error.ContextFull;
+        if (!try self.roomBeside(live, size, null)) return error.ContextFull; // the host tries again, staling none
         while (true) {
             kept.clearRetainingCapacity();
             rows.clearRetainingCapacity();
@@ -1592,6 +1589,15 @@ pub const Lanes = struct {
             noteStale(victim, "a placement needed its room (oldest first)");
             victim.stale = true;
         }
+    }
+
+    /// Whether `size` rows fit once every kept state outside the live extents (and `gone`) gave its room.
+    fn roomBeside(self: *Lanes, live: []const [2]usize, size: usize, gone: ?*Snap) !bool {
+        var rows: std.ArrayList([2]usize) = .empty;
+        defer rows.deinit(self.gpa);
+        try rows.appendSlice(self.gpa, live);
+        for (self.snaps.items) |sn| if (sn != gone and !sn.stale and clashes(live, sn.base, sn.base + sn.at)) try rows.append(self.gpa, .{ sn.base, sn.base + sn.at });
+        return place(rows.items, size, self.m.pool_cap) != null;
     }
 
     /// Where a prompt that resumes the kept state `sn` goes, decided before anything goes stale.
@@ -1616,6 +1622,8 @@ pub const Lanes = struct {
         }
         if (moved and !movable) {
             if (self.held != null) return error.KeptStateLost; // a cut-in waits for the paused pass: nothing goes stale
+            // no room even with the source's rows: wait (the host tries again) with the source still kept
+            if (!try self.roomBeside(live, size, sn)) return error.ContextFull;
             // the extent leaves the pool, or the wait ran out: the source goes stale first (before 0.1: it last)
             noteStale(sn, "its prompt's extent fits neither in place nor beside it; the prompt runs from 0 or from a state on disk");
             sn.stale = true;
@@ -3190,6 +3198,32 @@ test "a resume whose extent a live stream holds waits for it (ContextFull), then
     const r = try ln.placeResume(&live, 6 * c, &source, key, &.{});
     try std.testing.expect(r.kept == null and source.stale);
     try std.testing.expectEqual(@as(usize, 0), r.base);
+}
+
+test "a resume whose wait ran out with no room even as a new prompt stales nothing; it resumes in place later" {
+    const c = model.chunk_rows;
+    const gpa = std.testing.allocator;
+    var m: Model = undefined;
+    m.pool_cap = 14 * c;
+    m.io = std.testing.io;
+    var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null };
+    defer ln.snaps.deinit(gpa);
+    const key = try gpa.alloc(u32, 4 * c);
+    defer gpa.free(key);
+    for (key, 0..) |*t, i| t.* = @intCast(i % 1000);
+    // source rows [2c, 4c), held by a stream in [6c, 9c); streams in [0, 2c) and [10c, 14c); y idle in [9c, 10c)
+    var source: Snap = .{ .id = 1, .at = 2 * c, .base = 2 * c, .end = 8 * c, .path = pathKey(key[0 .. 2 * c], &.{}), .buf = undefined };
+    var y: Snap = .{ .id = 2, .at = c, .base = 9 * c, .end = 10 * c, .path = 2, .buf = undefined };
+    try ln.snaps.append(gpa, &source);
+    try ln.snaps.append(gpa, &y);
+    const live = [_][2]usize{ .{ 0, 2 * c }, .{ 6 * c, 9 * c }, .{ 10 * c, 14 * c } };
+    source.wanted = m.now() - held_wait_ns - 1; // the wait ran out; 6c fits nowhere even with the source's rows
+    try std.testing.expectError(error.ContextFull, ln.placeResume(&live, 6 * c, &source, key, &.{}));
+    try std.testing.expect(!source.stale and !y.stale);
+    // those streams ended: the prompt resumes its source in place
+    const r = try ln.placeResume(&.{}, 6 * c, &source, key, &.{});
+    try std.testing.expect(r.kept == &source and !source.stale and !y.stale);
+    try std.testing.expectEqual(@as(usize, 2 * c), r.base);
 }
 
 test "a placement that cannot fit beside the live streams stales no kept state; one that can stales only what it needs" {
