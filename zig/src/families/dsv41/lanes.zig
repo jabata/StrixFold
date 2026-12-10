@@ -665,6 +665,7 @@ pub const Snap = struct {
     buf: gpu.DeviceBuffer,
     stale: bool = false,
     wanted: u64 = 0, // when a request first waited for the live stream that holds these rows (placeKept; 0: none)
+    seen: u64 = 0, // when a request last waited for it: a wait no request asked about for held_wait_ns starts afresh
     end: usize = 0, // the extent end of the stream that kept it (placement holds [base, end) back while room allows)
     path: u64 = 0, // its key ids [0, at) hashed (pathKey): keptOver tells this prompt's own longer states from others'
 };
@@ -1624,7 +1625,7 @@ pub const Lanes = struct {
             if (self.held != null) return error.KeptStateLost; // a cut-in waits for the paused pass: nothing goes stale
             // no room even with the source's rows: wait (the host tries again) with the source still kept
             if (!try self.roomBeside(live, size, sn)) return error.ContextFull;
-            // the extent leaves the pool, or the wait ran out: the source goes stale first (before 0.1: it last)
+            // the extent leaves the pool, or the wait ran out, with room as new: the source goes stale first
             noteStale(sn, "its prompt's extent fits neither in place nor beside it; the prompt runs from 0 or from a state on disk");
             sn.stale = true;
             sn.wanted = 0;
@@ -1666,10 +1667,11 @@ pub const Lanes = struct {
         return false;
     }
 
-    /// Whether a request still waits for the live stream that holds `sn` (held_wait_ns from its first wait).
+    /// Whether a request still waits for the live stream holding `sn` (held_wait_ns; anew once none waited that long).
     fn patient(self: *const Lanes, sn: *Snap) bool {
         const t = self.m.now();
-        if (sn.wanted == 0) sn.wanted = t;
+        if (sn.wanted == 0 or t - sn.seen >= held_wait_ns) sn.wanted = t; // (its last waiter left: a new one waits)
+        sn.seen = t;
         return t - sn.wanted < held_wait_ns;
     }
 
@@ -3218,12 +3220,39 @@ test "a resume whose wait ran out with no room even as a new prompt stales nothi
     try ln.snaps.append(gpa, &y);
     const live = [_][2]usize{ .{ 0, 2 * c }, .{ 6 * c, 9 * c }, .{ 10 * c, 14 * c } };
     source.wanted = m.now() - held_wait_ns - 1; // the wait ran out; 6c fits nowhere even with the source's rows
+    source.seen = m.now();
     try std.testing.expectError(error.ContextFull, ln.placeResume(&live, 6 * c, &source, key, &.{}));
-    try std.testing.expect(!source.stale and !y.stale);
+    try std.testing.expect(!source.stale and !y.stale and m.now() - source.wanted > held_wait_ns);
+    // its waiter left; a request that asks once no one asked for held_wait_ns waits afresh
+    source.seen = m.now() - held_wait_ns - 1;
+    try std.testing.expectError(error.ContextFull, ln.placeResume(&live, 6 * c, &source, key, &.{}));
+    try std.testing.expect(!source.stale and m.now() - source.wanted < held_wait_ns);
     // those streams ended: the prompt resumes its source in place
     const r = try ln.placeResume(&.{}, 6 * c, &source, key, &.{});
-    try std.testing.expect(r.kept == &source and !source.stale and !y.stale);
+    try std.testing.expect(r.kept == &source and !source.stale and source.wanted == 0);
     try std.testing.expectEqual(@as(usize, 2 * c), r.base);
+}
+
+test "a resume whose extent leaves the pool with no room even as a new prompt stales nothing" {
+    const c = model.chunk_rows;
+    const gpa = std.testing.allocator;
+    var m: Model = undefined;
+    m.pool_cap = 10 * c;
+    m.io = std.testing.io;
+    var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null };
+    defer ln.snaps.deinit(gpa);
+    const key = try gpa.alloc(u32, 4 * c);
+    defer gpa.free(key);
+    for (key, 0..) |*t, i| t.* = @intCast(i % 1000);
+    // the source's rows [7c, 9c): its 4c extent leaves the pool; a live stream in [0, 7c) leaves only 3c even as new
+    var source: Snap = .{ .id = 1, .at = 2 * c, .base = 7 * c, .end = 9 * c, .path = pathKey(key[0 .. 2 * c], &.{}), .buf = undefined };
+    try ln.snaps.append(gpa, &source);
+    try std.testing.expectError(error.ContextFull, ln.placeResume(&.{.{ 0, 7 * c }}, 4 * c, &source, key, &.{}));
+    try std.testing.expect(!source.stale and source.wanted == 0);
+    // with room as a new prompt it runs as one, its source stale first
+    const r = try ln.placeResume(&.{.{ 0, 6 * c }}, 4 * c, &source, key, &.{});
+    try std.testing.expect(r.kept == null and source.stale);
+    try std.testing.expectEqual(@as(usize, 6 * c), r.base);
 }
 
 test "a placement that cannot fit beside the live streams stales no kept state; one that can stales only what it needs" {
