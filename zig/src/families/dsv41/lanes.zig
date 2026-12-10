@@ -3255,6 +3255,30 @@ test "a resume whose extent leaves the pool with no room even as a new prompt st
     try std.testing.expectEqual(@as(usize, 6 * c), r.base);
 }
 
+test "a held resume whose wait ran out with a sibling in its extent and no room as new stales neither" {
+    const c = model.chunk_rows;
+    const gpa = std.testing.allocator;
+    var m: Model = undefined;
+    m.pool_cap = 14 * c;
+    m.io = std.testing.io;
+    var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null };
+    defer ln.snaps.deinit(gpa);
+    const key = try gpa.alloc(u32, 4 * c);
+    defer gpa.free(key);
+    for (key, 0..) |*t, i| t.* = @intCast(i % 1000);
+    // source rows [2c, 4c), extent [2c, 8c) held by a stream in [6c, 9c); another prompt's state z in [5c, 6c)
+    var source: Snap = .{ .id = 1, .at = 2 * c, .base = 2 * c, .end = 8 * c, .path = pathKey(key[0 .. 2 * c], &.{}), .buf = undefined };
+    var z: Snap = .{ .id = 2, .at = c, .base = 5 * c, .end = 6 * c, .path = 2, .buf = undefined };
+    try ln.snaps.append(gpa, &source);
+    try ln.snaps.append(gpa, &z);
+    const live = [_][2]usize{ .{ 0, 2 * c }, .{ 6 * c, 9 * c }, .{ 10 * c, 14 * c } };
+    try std.testing.expect(ln.keptOver(4 * c, 8 * c, &source, key, &.{}));
+    source.wanted = m.now() - held_wait_ns - 1;
+    source.seen = m.now();
+    try std.testing.expectError(error.ContextFull, ln.placeResume(&live, 6 * c, &source, key, &.{}));
+    try std.testing.expect(!source.stale and !z.stale);
+}
+
 test "a placement that cannot fit beside the live streams stales no kept state; one that can stales only what it needs" {
     const c = model.chunk_rows;
     const gpa = std.testing.allocator;
