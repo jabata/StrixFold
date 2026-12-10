@@ -1696,7 +1696,8 @@ pub const Lanes = struct {
         try self.snaps.append(self.gpa, sn);
         errdefer _ = self.snaps.pop(); // (the errdefers above free it: the list must not keep it)
         self.next_snap += 1;
-        if (try self.begin(.snap_save)) {
+        const sent = try self.begin(.snap_save);
+        if (sent) {
             try self.wire.int(self.gpa, u64, sn.id);
             try self.wire.int(self.gpa, u32, @intCast(l.slot));
             try self.flush();
@@ -1704,8 +1705,14 @@ pub const Lanes = struct {
         self.m.snapCopy(l.slot, sn.buf.ptr, true) catch |err| {
             // rank 1 has the frame and may hold its part under this id: it lets it go as this rank does (the errdefers)
             self.sendDrop(sn.id) catch {};
+            if (sent and !broken(err)) _ = self.followersKept() catch |e| if (broken(e)) return e else false;
             return err;
         };
+        // a state a follower could not keep (its buffer refused) is kept nowhere: a restore needs every part
+        if (sent and !try self.followersKept()) {
+            try self.sendDrop(sn.id); // (the followers that kept their part let it go)
+            return error.PeerKeepFailed;
+        }
         // sf-disk: the kept state to disk too (its blocks mostly streamed already), unless its stream stays off disk
         if (keepTier(self.passDisk(), s)) |d| self.diskSave(d, sn, l.slot, at) catch |err| {
             if (broken(err)) ended(err) else d.line("event=save result=failed reason={s} tokens={d}", .{ @errorName(err), at });
@@ -1917,6 +1924,13 @@ pub const Lanes = struct {
         };
         sn.buf.free();
         self.gpa.destroy(sn);
+    }
+
+    /// Rank 0: every follower's answer to the snap_save just sent (each read, so the links stay in step); all kept.
+    fn followersKept(self: *Lanes) !bool {
+        var all = true;
+        for (self.m.followers()) |f| all = try keptAnswer(f.?, keep_answer_ms) and all;
+        return all;
     }
 
     /// snap_drop to rank 1 (whole or not at all, as every frame: flush counts the step).
@@ -2371,6 +2385,106 @@ test "a device that failed under a swallowed disk error: the follower's end and 
     }
 }
 
+/// Rank 1's snap_save: state `id` from slot `s` kept in `buf`; false if buffer, copy or map is refused, error if fatal.
+fn followKeep(gpa: std.mem.Allocator, m: anytype, kept: anytype, id: u64, s: usize, buf: anytype) !bool {
+    var b = buf catch |err| {
+        try refused(m, err);
+        return false;
+    };
+    m.snapCopy(s, b.ptr, true) catch |err| {
+        try refused(m, err); // (a failed device's buffer is left: its free could wait on it)
+        b.free();
+        return false;
+    };
+    kept.put(gpa, id, b) catch {
+        b.free();
+        return false;
+    };
+    return true;
+}
+
+test "rank 1 keeps a state only when its buffer and copy go through; a refused one is answered false, not fatal" {
+    const Buf = struct {
+        ptr: u64 = 0x1000,
+        frees: *usize,
+        pub fn free(b: *@This()) void {
+            b.frees.* += 1;
+        }
+    };
+    const Dev = struct {
+        copy_fails: bool = false,
+        failed: bool = false,
+        pub fn contextFailed(d: *@This()) bool {
+            return d.failed;
+        }
+        pub fn snapCopy(d: *@This(), _: usize, _: u64, _: bool) !void {
+            if (d.copy_fails) return error.GpuFailed;
+        }
+    };
+    const gpa = std.testing.allocator;
+    var frees: usize = 0;
+    var kept: std.AutoHashMapUnmanaged(u64, Buf) = .empty;
+    defer kept.deinit(gpa);
+    var dev: Dev = .{};
+    const no_room: anyerror!Buf = error.OutOfMemory; // the device had no room for the state's buffer
+    try std.testing.expect(!try followKeep(gpa, &dev, &kept, 1, 0, no_room));
+    try std.testing.expect(!kept.contains(1));
+    dev.copy_fails = true; // a copy the device survived: the buffer goes back
+    try std.testing.expect(!try followKeep(gpa, &dev, &kept, 2, 0, @as(anyerror!Buf, .{ .frees = &frees })));
+    try std.testing.expectEqual(@as(usize, 1), frees);
+    try std.testing.expect(!kept.contains(2));
+    dev.copy_fails = false;
+    try std.testing.expect(try followKeep(gpa, &dev, &kept, 3, 0, @as(anyerror!Buf, .{ .frees = &frees })));
+    try std.testing.expect(kept.contains(3));
+    dev.failed = true; // a refusal that left the device faulted still ends the follower
+    const lost: anyerror!Buf = error.GpuFailed;
+    try std.testing.expectError(error.GpuContextFailed, followKeep(gpa, &dev, &kept, 4, 0, lost));
+    dev.copy_fails = true; // a copy that faulted the device: its buffer is left (its free could wait on it)
+    const held: anyerror!Buf = .{ .frees = &frees };
+    try std.testing.expectError(error.GpuContextFailed, followKeep(gpa, &dev, &kept, 5, 0, held));
+    try std.testing.expectEqual(@as(usize, 1), frees);
+    try std.testing.expect(!kept.contains(4) and !kept.contains(5));
+}
+
+/// How long rank 0 waits for a follower's keep answer before it ends the pair (Timeout), as a collective would.
+const keep_answer_ms = 30_000;
+
+/// Rank 0: a follower's answer to the snap_save just sent, whether it kept its part; anything else is out of step.
+fn keptAnswer(peer: link.Link, ms: u32) !bool {
+    var pfd = [1]std.c.pollfd{.{ .fd = peer.fd, .events = std.c.POLL.IN, .revents = 0 }};
+    while (true) {
+        const r = std.c.poll(&pfd, 1, @intCast(ms));
+        if (r > 0) break;
+        if (r == 0) return error.Timeout;
+        if (std.c.errno(r) != .INTR) return error.PeerDown;
+    }
+    var rb: [16]u8 = undefined;
+    const got = try peer.recv(&rb);
+    if (got.len != 1 or got[0] > 1) return error.OutOfStep;
+    return got[0] == 1;
+}
+
+test "rank 0 reads a keep answer: one byte, 1 kept or 0 not; another frame is out of step, silence a timeout" {
+    var sv: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &sv));
+    defer for (sv) |fd| {
+        _ = std.c.close(fd);
+    };
+    const one: link.Link = .{ .fd = sv[1] };
+    const zero: link.Link = .{ .fd = sv[0] };
+    try std.testing.expectError(error.Timeout, keptAnswer(zero, 20)); // a silent follower ends the pair, not the wait
+    try one.send(&.{@intFromBool(true)});
+    try std.testing.expect(try keptAnswer(zero, 1000));
+    try one.send(&.{@intFromBool(false)});
+    try std.testing.expect(!try keptAnswer(zero, 1000));
+    try one.send(&.{2});
+    try std.testing.expectError(error.OutOfStep, keptAnswer(zero, 1000));
+    try one.send(&.{ 1, 1 });
+    try std.testing.expectError(error.OutOfStep, keptAnswer(zero, 1000));
+    _ = std.c.shutdown(sv[1], 1); // a follower gone: its side closed
+    try std.testing.expectError(error.PeerDown, keptAnswer(zero, 1000));
+}
+
 /// A GPU runtime call's failure without a sticky fault's result (HIP's GpuFailed, CUDA's CudaFailed).
 fn gpuFailure(err: anyerror) bool {
     return err == error.GpuFailed or err == error.CudaFailed;
@@ -2586,13 +2700,8 @@ fn followHeld(gpa: std.mem.Allocator, m: *Model, held: *Held(gpu.DeviceBuffer, d
                 const s: usize = try r.int(u32);
                 try r.end();
                 if (s >= max_streams) return error.BadSlot;
-                var b = try gpu.DeviceBuffer.alloc(m.ctx.d, m.snapBytes());
-                m.snapCopy(s, b.ptr, true) catch |err| {
-                    try refused(m, err); // (a failed device's buffer is left: its free could wait on it)
-                    b.free();
-                    continue;
-                };
-                try kept.put(gpa, id, b);
+                const ok = try followKeep(gpa, m, kept, id, s, gpu.DeviceBuffer.alloc(m.ctx.d, m.snapBytes()));
+                try peer.send(&.{@intFromBool(ok)}); // rank 0 waits for it, whatever happened here
             },
             .snap_restore => {
                 const id = try r.int(u64);
