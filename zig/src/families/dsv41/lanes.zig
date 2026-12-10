@@ -1560,7 +1560,7 @@ pub const Lanes = struct {
     /// the copy needs another state's room or would leave none for another request of its size: a copy that fills the
     /// pool makes the next prompt evict a kept state (the 5 x 500K check with the duplicate admitted fourth). Kept
     /// states hold their stream's whole extent back while a placement still fits so (placeSoft): its tail stays free
-    /// for the resume in place, which then stales nothing.
+    /// for the resume in place, which then stales nothing. No room even then: ContextFull, with nothing staled.
     fn placeKept(self: *Lanes, live: []const [2]usize, size: usize, source: ?*Snap) !usize {
         const gpa = self.gpa;
         var kept: std.ArrayList([3]usize) = .empty;
@@ -1568,6 +1568,10 @@ pub const Lanes = struct {
         var rows: std.ArrayList([2]usize) = .empty;
         defer rows.deinit(gpa);
         const held = if (source) |sn| !sn.stale and clashes(live, sn.base, sn.base + sn.at) else false;
+        // no room even once every kept state that can give its room gave it: wait (the host tries again), staling none
+        try rows.appendSlice(gpa, live);
+        for (self.snaps.items) |sn| if (!sn.stale and clashes(live, sn.base, sn.base + sn.at)) try rows.append(gpa, .{ sn.base, sn.base + sn.at });
+        if (place(rows.items, size, self.m.pool_cap) == null) return error.ContextFull;
         while (true) {
             kept.clearRetainingCapacity();
             rows.clearRetainingCapacity();
@@ -3186,6 +3190,49 @@ test "a resume whose extent a live stream holds waits for it (ContextFull), then
     const r = try ln.placeResume(&live, 6 * c, &source, key, &.{});
     try std.testing.expect(r.kept == null and source.stale);
     try std.testing.expectEqual(@as(usize, 0), r.base);
+}
+
+test "a placement that cannot fit beside the live streams stales no kept state; one that can stales only what it needs" {
+    const c = model.chunk_rows;
+    const gpa = std.testing.allocator;
+    var m: Model = undefined;
+    m.pool_cap = 14 * c;
+    m.io = std.testing.io;
+    var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null };
+    defer ln.snaps.deinit(gpa);
+    // live streams in [0, 5c) and [7c, 12c); idle kept states in the two gaps, [5c, 6c) and [12c, 13c)
+    var a: Snap = .{ .id = 1, .at = c, .base = 5 * c, .end = 6 * c, .path = 1, .buf = undefined };
+    var b: Snap = .{ .id = 2, .at = c, .base = 12 * c, .end = 13 * c, .path = 2, .buf = undefined };
+    try ln.snaps.append(gpa, &a);
+    try ln.snaps.append(gpa, &b);
+    const live = [_][2]usize{ .{ 0, 5 * c }, .{ 7 * c, 12 * c } };
+    try std.testing.expectError(error.ContextFull, ln.placeKept(&live, 4 * c, null)); // the gaps are 2c each
+    try std.testing.expect(!a.stale and !b.stale);
+    try std.testing.expectEqual(@as(usize, 5 * c), try ln.placeKept(&live, 2 * c, null)); // the oldest gives its room
+    try std.testing.expect(a.stale and !b.stale);
+    // a stale state in a gap is no obstacle: 2c goes there and the idle one keeps its room
+    b.stale = true;
+    a.stale = false;
+    try std.testing.expectEqual(@as(usize, 12 * c), try ln.placeKept(&live, 2 * c, null));
+    try std.testing.expect(!a.stale);
+}
+
+test "a kept state inside a live extent that reaches into the only gap: the placement waits, the idle one stays" {
+    const c = model.chunk_rows;
+    const gpa = std.testing.allocator;
+    var m: Model = undefined;
+    m.pool_cap = 12 * c;
+    m.io = std.testing.io;
+    var ln: Lanes = .{ .gpa = gpa, .m = &m, .peer = null };
+    defer ln.snaps.deinit(gpa);
+    // live [0, 5c) and [7c, 12c); x's rows [4c, 6c) clash the first (it never gives room); y idle in [6c, 7c)
+    var x: Snap = .{ .id = 1, .at = 2 * c, .base = 4 * c, .end = 6 * c, .path = 1, .buf = undefined };
+    var y: Snap = .{ .id = 2, .at = c, .base = 6 * c, .end = 7 * c, .path = 2, .buf = undefined };
+    try ln.snaps.append(gpa, &x);
+    try ln.snaps.append(gpa, &y);
+    const live = [_][2]usize{ .{ 0, 5 * c }, .{ 7 * c, 12 * c } };
+    try std.testing.expectError(error.ContextFull, ln.placeKept(&live, 2 * c, null));
+    try std.testing.expect(!x.stale and !y.stale);
 }
 
 test "kept states give their room least recently used first: a resumed one goes last" {
