@@ -1,5 +1,7 @@
 # StrixFold
 
+> **Branch `jabata-production`:** the exact StrixFold build we run in production on two Strix Halo boxes (upstream main + our open/merged PRs, commit e4f5c050), published as-is and unsupported; maintained with AI assistance (Claude Code). Upstream: [Shoestring-dev/StrixFold](https://github.com/Shoestring-dev/StrixFold).
+
 [![Discord](https://img.shields.io/badge/Discord-StrixFold-5865F2?logo=discord&logoColor=white)](https://discord.gg/D4FgAJnKd9)
 [![X](https://img.shields.io/badge/X-@Shoestring__Dev-000000?logo=x&logoColor=white)](https://x.com/Shoestring_Dev)
 
